@@ -1,0 +1,22 @@
+{
+  "name": "koishi-plugin-xxsl-1",
+  "description": "欢乐斗地主双龙牌简化版（测试中）",
+  "version": "0.0.8",
+  "main": "lib/index.js",
+  "typings": "lib/index.d.ts",
+  "files": [
+    "lib",
+    "dist"
+  ],
+  "license": "MIT",
+  "scripts": {},
+  "keywords": [
+    "chatbot",
+    "koishi",
+    "plugin"
+  ],
+  "devDependencies": {},
+  "peerDependencies": {
+    "koishi": "^4.18.7"
+  }
+}
