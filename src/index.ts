@@ -6,7 +6,10 @@ import random from 'random'
 import zhCN from './locales/zh-CN';
 console.log("✅ WWC插件开始加载，请确保locales文案文件语法正确、index.ts无语法错误");
 export const name = 'xxck-1'
-export const inject = ['database','canvas'] // 注入canvas服务
+// 只注入 database：canvas 由 puppeteer 提供，但不能让它成为插件启动的硬依赖。
+// puppeteer 启动失败时 canvas 服务缺失，若写进 inject 会导致整个插件 apply 不执行、所有 WWC 指令失效。
+// 各绘图函数已做 if (!ctx.canvas) 判空降级，纯文字功能照常可用。
+export const inject = ['database']
 export interface PluginConfig {
   masterQQ: string
   signResetHour: number
@@ -31,11 +34,15 @@ export interface PluginConfig {
   eventPool7Weights: string    // 限时7星池0~7星权重（整数），如 3000,2500,2000,1500,750,150,100,50
   disturbStarProbs: string     // 扰动抽卡5/6/7星权重（整数），如 54,36,10
   // 超级幸运配置
-  superLuckyChance: number        // 每抽触发概率（百分比）
+  superLuckyChance: number        // 每抽触发概率（百分比，默认0.5）
   superLuckyDisturbMin: number    // 额外扰动下限
   superLuckyDisturbMax: number    // 额外扰动上限
   superLuckyVaporMin: number      // 额外水汽下限
   superLuckyVaporMax: number      // 额外水汽上限
+  // 每日全服限购 / 排行榜显示人数
+  shopDailyLimit: number          // 店铺每张卡每日全服限购次数（默认5）
+  ranking1DisplayCount: number    // WWC排名1 显示前N名（默认20）
+  ranking2DisplayCount: number    // WWC排名2 显示前N名（默认20）
 }
 
 export const Config = Schema.object({
@@ -111,8 +118,8 @@ eventExchangePrice7: Schema.number()
     .min(1)
     .max(10000),
   superLuckyChance: Schema.number()
-    .description('超级幸运：每抽触发概率（百分比，默认1）')
-    .default(1)
+    .description('超级幸运：每抽触发概率（百分比，默认0.5，支持小数）')
+    .default(0.5)
     .min(0)
     .max(100),
   superLuckyDisturbMin: Schema.number()
@@ -151,6 +158,21 @@ eventExchangePrice7: Schema.number()
     .description('扰动抽卡各星级权重（相对比例），按5/6/7星逗号分隔。默认 54,36,10')
     .default('54,36,10')
     .role('textarea'),
+  shopDailyLimit: Schema.number()
+    .description('WWC店铺每张卡每日全服限购次数（默认5）；修改后对新的一天生效，当日已生成的店铺沿用生成时的额度')
+    .default(5)
+    .min(1)
+    .max(1000),
+  ranking1DisplayCount: Schema.number()
+    .description('WWC排名1 图片显示的玩家数量（默认20）')
+    .default(20)
+    .min(1)
+    .max(100),
+  ranking2DisplayCount: Schema.number()
+    .description('WWC排名2 图片显示的玩家数量（默认20）')
+    .default(20)
+    .min(1)
+    .max(100),
 }) satisfies Schema<PluginConfig>
 
 declare module 'koishi' {
@@ -292,6 +314,7 @@ async function getNextId(ctx: Context, table: any) {
   return list.length ? (list[0].id as number) + 1 : 1;
 }
 
+
 // ======================
 // 读取某日店铺行（按 card_id 去重合并）
 // 背景：早期「WWC升格」回写全服限购时 upsert 未带主键 id，
@@ -358,6 +381,14 @@ function parseStarConfig(ctx: Context, raw: string, count: number, fallback: num
   }
   return arr;
 }
+// ⚡ 超级幸运累计器：disturbance/vapor 为本条指令的总和，hits 记录每次触发的单独数值。
+// 上限配置约束的是「单次触发」，一次多连抽可能命中多次并累加；hits 用于播报时写出加和组成，避免被误读成上限失效。
+type LuckyTotal = {
+  disturbance: number;
+  vapor: number;
+  hits: { disturbance: number; vapor: number }[];
+};
+
 // ⚡ 超级幸运：每抽有 superLuckyChance% 的概率额外获得扰动与水汽（区间随机，两端可取）
 // 返回是否触发，并把额外奖励累加到传入的计数器上
 function rollSuperLucky(
@@ -368,7 +399,7 @@ function rollSuperLucky(
     superLuckyVaporMin: number,
     superLuckyVaporMax: number
   },
-  counter: { disturbance: number; vapor: number }
+  counter: LuckyTotal
 ): boolean {
   if (cfg.superLuckyChance <= 0) return false;
   if (Math.random() * 100 >= cfg.superLuckyChance) return false;
@@ -376,17 +407,35 @@ function rollSuperLucky(
   const dMax = Math.max(cfg.superLuckyDisturbMin, cfg.superLuckyDisturbMax);
   const vMin = Math.min(cfg.superLuckyVaporMin, cfg.superLuckyVaporMax);
   const vMax = Math.max(cfg.superLuckyVaporMin, cfg.superLuckyVaporMax);
-  counter.disturbance += dMin + Math.floor(Math.random() * (dMax - dMin + 1));
-  counter.vapor += vMin + Math.floor(Math.random() * (vMax - vMin + 1));
+  const d = dMin + Math.floor(Math.random() * (dMax - dMin + 1));
+  const v = vMin + Math.floor(Math.random() * (vMax - vMin + 1));
+  counter.disturbance += d;
+  counter.vapor += v;
+  counter.hits.push({ disturbance: d, vapor: v });
   return true;
 }
+
+// 把多次触发的数值拼成加和式：单次返回数值本身，多次返回 (a+b)=total。
+// 触发过多时截断明细，保留总次数与总和，避免消息过长。
+function luckyParts(values: number[], total: number): string {
+  if (values.length <= 1) return String(total);
+  const MAX_SHOWN = 8;
+  const shown = values.slice(0, MAX_SHOWN).join('+');
+  const rest = values.length > MAX_SHOWN ? `+…另${values.length - MAX_SHOWN}次` : '';
+  return `(${shown}${rest})=${total}`;
+}
+
 // 抽卡结束后统一播报超级幸运。返回是否实际发送了消息（用于统计本条指令的发送条数）
-async function sendSuperLucky(ctx: Context, session: Session, total: { disturbance: number; vapor: number }): Promise<boolean> {
+async function sendSuperLucky(ctx: Context, session: Session, total: LuckyTotal): Promise<boolean> {
   if (total.disturbance <= 0 && total.vapor <= 0) return false;
-  ctx.logger.info(`超级幸运触发：扰动+${total.disturbance}，水汽+${total.vapor}`);
+  const count = total.hits.length || 1; // 兼容未记录明细的旧调用
+  const dParts = luckyParts(total.hits.map(h => h.disturbance), total.disturbance);
+  const vParts = luckyParts(total.hits.map(h => h.vapor), total.vapor);
+  ctx.logger.info(`超级幸运触发 ${count} 次：扰动+${dParts}，水汽+${vParts}`);
   await session.send(build_msg(session, session.text('tip.draw.superLucky', {
-    disturbance: total.disturbance,
-    vapor: total.vapor
+    count,
+    disturbance: dParts,
+    vapor: vParts
   })));
   return true;
 }
@@ -547,6 +596,7 @@ async function _warehouse_draw_image(
     const showRows = Math.min(COL_MAX, total || 1);
     const canvasWidth = PADDING + colCount * (COLUMN_WIDTH + COLUMN_GAP) + PADDING;
     const canvasHeight = TITLE_HEIGHT + showRows * ROW_HEIGHT + PADDING * 2;
+    if (!ctx.canvas) return null; // canvas 服务缺失时降级，不抛错
     const canvas = await ctx.canvas.createCanvas(canvasWidth, canvasHeight);
     const ctx2d = canvas.getContext("2d");
     if (!ctx2d) return null;
@@ -597,7 +647,9 @@ async function _shop_draw_image(
   drawLeft: number,
   usedExchange: number,
   limitExchange: number,
-  shopCards: any[]
+  shopCards: any[],
+  eventDraw6?: number,
+  eventDraw7?: number
 ) {
   ctx.logger.info("开始绘制店铺图片（最终稳定版）");
   try {
@@ -640,8 +692,11 @@ async function _shop_draw_image(
     // 玩家信息
     ctx2d.fillStyle = "#222";
     ctx2d.font = `20px ${FONT_FAMILY}`;
+    const ev6Str = String(eventDraw6 ?? 0);
+    const ev7Str = String(eventDraw7 ?? 0);
     ctx2d.fillText(`玩家：${userName}`, BASE_X, BASE_Y + 80);
     ctx2d.fillText(`热带扰动：${distStr}｜水汽：${vaporStr}｜剩余抽数：${drawStr}`, BASE_X, BASE_Y + 120);
+    ctx2d.fillText(`剩余限时抽数：6星 ${ev6Str}｜7星 ${ev7Str}`, BASE_X, BASE_Y + 158);
 
     // 表头
     const headerY = BASE_Y + 200;
@@ -914,13 +969,14 @@ async function _ranking_draw_image(
   headerRankText: string, // 渲染后的表头-排名
   headerPlayerText: string, // 渲染后的表头-玩家
   headerCountText: string, // 渲染后的表头-数量
-  mineText: string // 渲染后的我的排名
+  mineText: string, // 渲染后的我的排名
+  displayCount: number = 20 // 显示前N名（来自配置）
 ) {
   try {
     const img_width = 600;
     const line_height = 32;
     const header = 130;
-    const total_height = header + (Math.min(ranking_list.length, 20) * line_height) + 60;
+    const total_height = header + (Math.min(ranking_list.length, displayCount) * line_height) + 60;
     if (!ctx.canvas) return null;
     const canvas = await ctx.canvas.createCanvas(img_width, total_height);
     const ctx2d = canvas.getContext("2d");
@@ -937,7 +993,7 @@ async function _ranking_draw_image(
     ctx2d.fillText(headerRankText, 60, 95); // 使用渲染后表头
     ctx2d.fillText(headerPlayerText, 200, 95);
     ctx2d.fillText(headerCountText, 460, 95);
-    const showList = ranking_list.slice(0, 20);
+    const showList = ranking_list.slice(0, displayCount);
     showList.forEach((item, i) => {
       const rank = item[0] ?? "-";
       const name = item[1] ?? "未知";
@@ -1102,7 +1158,7 @@ async function _do_sign(
   const newDrawCount = (userAsset[0]?.draw_count ?? 0) + SIGN_DRAW_COUNT;
 
   // 每日限购重置说明：
-  // 限购记录按日期存在 gacha_shop_daily（每张卡一行，server_limit=5，server_bought 当日累加），
+  // 限购记录按日期存在 gacha_shop_daily（每张卡一行，server_limit=配置项 shopDailyLimit，server_bought 当日累加），
   // 每天首次执行 WWC店铺 时会以新日期生成一批 server_bought=0 的记录，
   // 日期与签到共用同一套 resetHour/resetMinute，因此限购天然随日期自动重置，签到无需额外处理。
 
@@ -1204,7 +1260,7 @@ async function _do_draw(
   let no6star = userCount.length ? userCount[0].no_6star_draws : 0;
   let no7star = userCount.length ? userCount[0].no_7star_draws : 0;
   const highStarCards: any[] = [];
-  const luckyTotal = { disturbance: 0, vapor: 0 };
+  const luckyTotal: LuckyTotal = { disturbance: 0, vapor: 0, hits: [] };
   for (let i = 0; i < draw_times; i++) {
     let selectedStar: number;
     let guarantee = false;
@@ -1376,6 +1432,8 @@ async function _do_upgrade(ctx: Context, session: Session, card_ids: string[],si
   ctx.logger.info(`[升格] ${qq} 使用店铺日期：${today}`);
   let total_cost = 0
   const shop_card_info: any[] = []
+  const skippedMaxed: string[] = [] // 本次请求中已满级、被跳过的卡片编号
+  const skippedLimit: string[] = [] // 本次请求中因全服限购售罄、被跳过的卡片编号
 
   // 查询今日店铺卡片+普通卡池信息
   const [shopCards, cardPool] = await Promise.all([
@@ -1397,13 +1455,41 @@ async function _do_upgrade(ctx: Context, session: Session, card_ids: string[],si
       return await session.send(build_msg(session, session.text('error.upgrade.cardNotInPool', { cid })))
     }
 
-    // 全服限购
-    const remaining = Math.max(0, shopCard.server_limit - shopCard.server_bought);
-    if (num > remaining) {
-      return await session.send(build_msg(session, session.text('error.upgrade.cardLimitExceed', { cid, remaining })))
+    // 满级卡不可在店铺继续购买：已满级的卡跳过（不计入本次购买、不扣费、不占限购），
+    // 其余未满级的卡照常升格，不让一张满级卡把整条指令拖垮。
+    // gacha_user_card 历史上存在 (qq, card_id) 重复行，这里取最高等级判断。
+    const ownedCards = await ctx.database.get('gacha_user_card', { qq, card_id: cid })
+    const ownedLevel = ownedCards.length
+      ? Math.max(...ownedCards.map(c => c.card_level ?? 0))
+      : -1 // 未拥有时视为 -1：本次最多买 CARD_LEVEL_MAX + 1 张（首张建 0 级，逐张升到满级）
+    const maxBuyable = CARD_LEVEL_MAX - ownedLevel
+    if (maxBuyable <= 0) {
+      // 跳过这张满级卡，继续判定本指令里的其他卡；满级卡不参与后面的全服限购判定
+      ctx.logger.info(`[升格跳过] ${qq} 的卡片 ${cid} 已满级（${ownedLevel}），本次跳过`)
+      skippedMaxed.push(String(cid))
+      continue
+    }
+    // 未满级但买超量：裁剪到补满所需张数，多出来的不买（不再整单拒绝）
+    // 避免出现买到最后一张已满级、后续只能折算扰动的尴尬情况。
+    let buyNum = Math.min(num, maxBuyable)
+    if (buyNum < num) {
+      ctx.logger.info(`[升格裁剪] ${qq} 的卡片 ${cid} 请求 ${num} 张，超出可升级次数 ${maxBuyable}，本次按 ${buyNum} 张成交`)
     }
 
-    for (let i = 0; i < num; i++) {
+    // 全服限购：售罄/限购不足不再让整单失败，和满级跳过同一口径——
+    // 卖完的卡整张跳过，仅剩部分次数则裁剪到剩余量，不让一张卡拖垮整条指令。
+    const remaining = Math.max(0, shopCard.server_limit - shopCard.server_bought);
+    if (remaining <= 0) {
+      ctx.logger.info(`[升格跳过] ${qq} 的卡片 ${cid} 全服限购已售罄，本次跳过`)
+      skippedLimit.push(String(cid))
+      continue
+    }
+    if (buyNum > remaining) {
+      ctx.logger.info(`[升格裁剪] ${qq} 的卡片 ${cid} 请求 ${buyNum} 张，全服仅剩 ${remaining} 次，本次按 ${remaining} 张成交`)
+      buyNum = remaining
+    }
+
+    for (let i = 0; i < buyNum; i++) {
       shop_card_info.push({
         id: shopCard.id,
         card_id: shopCard.card_id,
@@ -1415,6 +1501,15 @@ async function _do_upgrade(ctx: Context, session: Session, card_ids: string[],si
       })
       total_cost += shopCard.price
     }
+  }
+
+  // 若本次请求的卡全部被跳过（满级/售罄），没有可执行的升格，直接提示并结束（不发空的成功消息）
+  if (!shop_card_info.length) {
+    ctx.logger.info(`[升格] ${qq} 请求兑换的卡片均不可购买，满级跳过：${skippedMaxed.join(',') || '无'}，售罄跳过：${skippedLimit.join(',') || '无'}`)
+    let noneMsg = session.text('error.upgrade.noneAvailable')
+    if (skippedMaxed.length) noneMsg += "\n" + session.text('tip.upgrade.skippedMaxed', { cids: skippedMaxed.join('、') })
+    if (skippedLimit.length) noneMsg += "\n" + session.text('tip.upgrade.skippedLimit', { cids: skippedLimit.join('、') })
+    return await session.send(build_msg(session, noneMsg))
   }
 
   // 资源校验
@@ -1431,27 +1526,44 @@ async function _do_upgrade(ctx: Context, session: Session, card_ids: string[],si
   const upgrade_result: [string, string, string][] = []
   let is_upgrade = false, disturbance_total = 0, water_vapor_total = 0
 
+  // 本次请求中每张卡实际占用的全服限购次数。
+  // 必须是累计值：同一张卡一次买多张时，若每张都按同一个 server_bought 快照 +1 写回，最终只会加 1 次。
+  // 命中满级兜底（卡片已满级、只折算扰动）的那几次不占用限购，因此不计入。
+  const boughtUsed: Record<string, number> = {}
+
   for (const card of shop_card_info) {
     const star_symbol = get_star_symbol(card.card_star)
     upgrade_result.push([star_symbol, card.card_id, card.card_name])
 
     const user_card = await ctx.database.get('gacha_user_card', { qq, card_id: card.card_id })
+    let consumeLimit = true
     if (!user_card.length) {
       await ctx.database.upsert('gacha_user_card', [{ qq, card_id: card.card_id, card_level: 0 }])
       water_vapor_total += INIT_WATER_VAPOR[card.card_star as keyof typeof INIT_WATER_VAPOR]
     } else {
-      if (user_card[0].card_level < CARD_LEVEL_MAX) {
+      // 与前面的满级校验口径一致：历史重复行取等级最高的一行继续升级，避免校验用 A 行、写入改 B 行
+      const topCard = user_card.reduce((a, b) => ((b.card_level ?? 0) > (a.card_level ?? 0) ? b : a))
+      if ((topCard.card_level ?? 0) < CARD_LEVEL_MAX) {
         await ctx.database.upsert('gacha_user_card', [{
-          id: user_card[0].id,
-          qq, card_id: card.card_id, card_level: user_card[0].card_level + 1
+          id: topCard.id,
+          qq, card_id: card.card_id, card_level: (topCard.card_level ?? 0) + 1
         }])
         is_upgrade = true
         water_vapor_total += UPGRADE_WATER_VAPOR[card.card_star as keyof typeof UPGRADE_WATER_VAPOR]
       } else {
+        // 兜底：仅并发请求同时通过满级校验时才会走到这里（等级不会被顶破满级），
+        // 正常单次请求已被 maxBuyable 挡住。
+        // 此时卡片已满级、只折算扰动，等价于「没有真正买到卡」，因此本次购买不扣全服限购次数。
+        consumeLimit = false
         const d = STAR_TO_DISTURBANCE[card.card_star as keyof typeof STAR_TO_DISTURBANCE]
         if (d > 0) disturbance_total += d
+        ctx.logger.info(`[升格] ${qq} 的卡片 ${card.card_id} 已满级，折算扰动 ${d}，本次不占用全服限购`)
       }
     }
+
+    const cidKey = String(card.card_id)
+    const usedNow = (boughtUsed[cidKey] ?? 0) + (consumeLimit ? 1 : 0)
+    boughtUsed[cidKey] = usedNow
 
     // 更新全服限购（日期统一）
     // 必须带上主键 id：该表主键是 id 而非 card_id，缺 id 的 upsert 会被当成新记录插入，
@@ -1462,7 +1574,7 @@ async function _do_upgrade(ctx: Context, session: Session, card_ids: string[],si
       card_star: card.card_star,
       price: card.price,
       server_limit: card.server_limit,
-      server_bought: card.server_bought + 1
+      server_bought: card.server_bought + usedNow
     }
     await ctx.database.upsert('gacha_shop_daily', [
       card.id != null ? { id: card.id, ...shopRow } : { ...shopRow }
@@ -1481,7 +1593,13 @@ async function _do_upgrade(ctx: Context, session: Session, card_ids: string[],si
   msg += "\n" + session.text('tip.upgrade.cost', { total_cost });
   msg += "\n" + session.text('tip.upgrade.water', { water_vapor_total });
   msg += "\n" + session.text('tip.upgrade.disturb', { disturbance_total });
-  ctx.logger.info(`用户${qq}升格兑换完成：消耗热带扰动${total_cost}，获得水汽${water_vapor_total}、热带扰动${disturbance_total}`);
+  if (skippedMaxed.length) {
+    msg += "\n" + session.text('tip.upgrade.skippedMaxed', { cids: skippedMaxed.join('、') });
+  }
+  if (skippedLimit.length) {
+    msg += "\n" + session.text('tip.upgrade.skippedLimit', { cids: skippedLimit.join('、') });
+  }
+  ctx.logger.info(`用户${qq}升格兑换完成：消耗热带扰动${total_cost}，获得水汽${water_vapor_total}、热带扰动${disturbance_total}，跳过已满级卡片：${skippedMaxed.join(',') || '无'}，跳过售罄卡片：${skippedLimit.join(',') || '无'}`);
   await session.send(build_msg(session, msg));
 }
 
@@ -1710,13 +1828,15 @@ async function _do_collection(ctx: Context, session: Session, part?: 1 | 2 | 3, 
 }
 
 async function _do_shop(ctx: Context, session: Session,signResetHour?: number,
-  signResetMinute?: number) {
+  signResetMinute?: number, dailyLimit: number = 5) {
   ctx.logger.info('收到指令：WWC店铺（按签到时间刷新版）');
   try {
     const qq = await getUnifiedQQ(ctx, session);
     const user = await ctx.database.get('gacha_user', { qq });
     if (!user.length) return await session.send(h.text(session.text('error.common.notRegister')));
     const showName = user[0].status === 1 ? user[0].nickname : qq;
+    // 每张卡每日全服限购次数（配置项 shopDailyLimit）
+    const perCardLimit = Math.max(1, Math.floor(dailyLimit) || 5);
 
     // ==============================================
     // 🔥 店铺日期计算 → 完全和签到用同一套时间逻辑
@@ -1773,7 +1893,7 @@ await ctx.database.create('gacha_shop_daily', {
   card_star: card.card_star,
   price: randomPrice,
   server_bought: 0,
-  server_limit: 5
+  server_limit: perCardLimit
 });
       }
       todayShop = await getShopRowsByDate(ctx, today);
@@ -1787,7 +1907,7 @@ await ctx.database.create('gacha_shop_daily', {
       // 每日限购剩余 = 当日全服限购额度 - 当日已购次数，
       // 与 WWC升格 的实际校验口径（server_limit - server_bought）保持一致。
       // 注意：不要再改回读 gacha_shop_limit.left_limit——那是个从不被扣减的旧字段，图上会永远显示 5。
-      const limit = item.server_limit ?? 5;
+      const limit = item.server_limit ?? perCardLimit;
       const bought = item.server_bought ?? 0;
       return {
         id: item.card_id,
@@ -1804,9 +1924,12 @@ await ctx.database.create('gacha_shop_daily', {
     const dist = userAsset[0]?.tropical_disturbance ?? 0;
     const vapor = userAsset[0]?.water_vapor ?? 0;
     const drawLeft = userAsset[0]?.draw_count ?? 0;
+    const eventDraw = await ctx.database.get('gacha_user_event_draw', { qq });
+    const eventDraw6 = eventDraw[0]?.draw6 ?? 0;
+    const eventDraw7 = eventDraw[0]?.draw7 ?? 0;
 
     const img = await _shop_draw_image(
-      ctx, session, showName, today, dist, vapor, drawLeft, 0, 0, shopCardList
+      ctx, session, showName, today, dist, vapor, drawLeft, 0, 0, shopCardList, eventDraw6, eventDraw7
     );
     if (!img) return await session.send(h.text(session.text('error.common.imageGenerate')));
     await session.send(img);
@@ -1817,7 +1940,7 @@ await ctx.database.create('gacha_shop_daily', {
   }
 }
 
-async function _do_ranking(ctx: Context, session: Session) {
+async function _do_ranking(ctx: Context, session: Session, displayCount: number = 20) {
   ctx.logger.info("WWC排名1 开始执行");
   try {
     const qq = await getUnifiedQQ(ctx, session);
@@ -1855,7 +1978,7 @@ async function _do_ranking(ctx: Context, session: Session) {
         user_rank = rank;
         user_collected = item.collected_num;
       }
-      if (rank <= 20) {
+      if (rank <= displayCount) {
         ranking_list.push([rank, item.show_name, item.collected_num]);
       }
     });
@@ -1876,7 +1999,8 @@ async function _do_ranking(ctx: Context, session: Session) {
       headerRankText,
       headerPlayerText,
       headerCountText,
-      mineText
+      mineText,
+      displayCount
     );
     if (img_base64) {
       await session.send(img_base64);
@@ -1893,7 +2017,7 @@ async function _do_ranking(ctx: Context, session: Session) {
 // WWC排名2：按7/6星战力分排行
 // 计分规则：每张7星 0级20分、每升1级+15；每张普通6星 0级5分、每升1级+3；每张限时6星 0级8分、每升1级+6
 // 与排名1使用同一绘图函数，仅文案/数据不同
-async function _do_ranking2(ctx: Context, session: Session) {
+async function _do_ranking2(ctx: Context, session: Session, displayCount: number = 20) {
   ctx.logger.info("WWC排名2 开始执行");
   try {
     const qq = await getUnifiedQQ(ctx, session);
@@ -1958,7 +2082,7 @@ async function _do_ranking2(ctx: Context, session: Session) {
         user_rank = rank;
         user_score = item.total_score;
       }
-      if (rank <= 20) {
+      if (rank <= displayCount) {
         ranking_list.push([rank, item.show_name, item.total_score]);
       }
     });
@@ -1979,7 +2103,8 @@ async function _do_ranking2(ctx: Context, session: Session) {
       headerRankText,
       headerPlayerText,
       headerCountText,
-      mineText
+      mineText,
+      displayCount
     );
     if (img_base64) {
       await session.send(img_base64);
@@ -1992,6 +2117,7 @@ async function _do_ranking2(ctx: Context, session: Session) {
     await session.send(build_msg(session, session.text('error.ranking.fail')));
   }
 }
+
 
 async function _do_switch(ctx: Context, session: Session, type: "global" | "group", action: "open" | "close", masterQQ: string) {
   const userQQ = await getUnifiedQQ(ctx, session);
@@ -2128,10 +2254,17 @@ async function _do_event_exchange(
   if (!user.length) return await session.send(build_msg(session, session.text('error.common.notRegister')));
   const showName = user[0].status === 1 ? user[0].nickname : qq;
 
-  const events = await getOpenEventPool(ctx);
-  const ev = events.find(e => e.code === code);
-  if (!ev) return await session.send(build_msg(session, session.text('error.eventExchange.pool.none')));
-  const star = ev.card_star;
+  // 支持用 6 / 7 代替期数，直接兑换对应星级的限时抽数（不依赖当前开放的卡池）
+  const starByDigit = code === '6' || code === '7' ? Number(code) : null;
+  let star: number;
+  if (starByDigit !== null) {
+    star = starByDigit;
+  } else {
+    const events = await getOpenEventPool(ctx);
+    const ev = events.find(e => e.code === code);
+    if (!ev) return await session.send(build_msg(session, session.text('error.eventExchange.pool.none')));
+    star = ev.card_star;
+  }
   const price = star === 6 ? price6 : price7;
   const total = price * realCnt;
   const asset = await ctx.database.get('gacha_user_draw_count', { qq });
@@ -2142,9 +2275,10 @@ async function _do_event_exchange(
   const old = ud[0] ?? { draw6:0, draw7:0 };
   const key = `draw${star}`;
   await ctx.database.upsert('gacha_user_event_draw', [{ qq, [key]: Number(old[key as keyof typeof old]) + realCnt }]);
-  ctx.logger.info(`[限时兑换] ${showName}(${qq}) 卡池${code} 兑换${realCnt}抽，消耗水汽${total}（${vapor}→${vapor - total}），${star}星限时抽数余额${Number(old[key as keyof typeof old]) + realCnt}`);
+  const codeLabel = starByDigit !== null ? `${star}星限时抽数` : code;
+  ctx.logger.info(`[限时兑换] ${showName}(${qq}) ${codeLabel} 兑换${realCnt}抽，消耗水汽${total}（${vapor}→${vapor - total}），${star}星限时抽数余额${Number(old[key as keyof typeof old]) + realCnt}`);
   await session.send(build_msg(session,
-    session.text('tip.eventExchange.success', { code, count: realCnt, cost: total })
+    session.text('tip.eventExchange.success', { code: codeLabel, count: realCnt, cost: total })
   ));
 }
 
@@ -2248,7 +2382,7 @@ if (have < count) {
       probabilityPool.push(item.star);
     }
   });
-  const luckyTotal = { disturbance: 0, vapor: 0 };
+  const luckyTotal: LuckyTotal = { disturbance: 0, vapor: 0, hits: [] };
   let newPityCount = currentPity.pityCount;
   for (let i = 0; i < count; i++) {
     let drawCard: any;
@@ -2477,7 +2611,7 @@ async function _do_disturb_draw(ctx: Context, session: Session, count: number, l
   let disturbanceTotal = 0;
   let waterVaporTotal = 0;
   let isUpgrade = false;
-  const luckyTotal = { disturbance: 0, vapor: 0 };
+  const luckyTotal: LuckyTotal = { disturbance: 0, vapor: 0, hits: [] };
 
   for (let i = 0; i < count; i++) {
     const selectedStar = weightedPool[Math.floor(Math.random() * weightedPool.length)];
@@ -2929,7 +3063,7 @@ ctx.command('WWC驳回 <QQ:string>', '驳回昵称申请，显示QQ或原昵称'
     .action(async (argv) => {
       if (!argv.session) return;
       const session = argv.session;
-      await _do_shop(ctx, session,config.signResetHour, config.signResetMinute);
+      await _do_shop(ctx, session,config.signResetHour, config.signResetMinute, config.shopDailyLimit);
     });
 
   ctx.command('WWC升格 <编号...>', '兑换店铺卡片，消耗热带扰动，支持多编号同时兑换')
@@ -2989,23 +3123,23 @@ ctx.command('WWC驳回 <QQ:string>', '驳回昵称申请，显示QQ或原昵称'
       await _do_collection(ctx, session, 3, collectionPatterns);
     });
 
-  ctx.command('WWC排名1', '查看全服收藏排行，显示前20名+自身排名，生成可视化排行图')
+  ctx.command('WWC排名1', '查看全服收藏排行，显示前N名+自身排名（N可配置），生成可视化排行图')
     .alias('wwc排名1')
     .alias('WWC排行1')
     .alias('WWC榜单')
     .action(async (argv) => {
       if (!argv.session) return;
       const session = argv.session;
-      await _do_ranking(ctx, session);
+      await _do_ranking(ctx, session, config.ranking1DisplayCount);
     });
 
-  ctx.command('WWC排名2', '查看全服7/6星战力评分排行（7星0级20分每级+15，普通6星0级5分每级+3，限时6星0级8分每级+6），显示前20名+自身排名')
+  ctx.command('WWC排名2', '查看全服7/6星战力评分排行（7星0级20分每级+15，普通6星0级5分每级+3，限时6星0级8分每级+6），显示前N名+自身排名（N可配置）')
     .alias('wwc排名2')
     .alias('WWC排行2')
     .action(async (argv) => {
       if (!argv.session) return;
       const session = argv.session;
-      await _do_ranking2(ctx, session);
+      await _do_ranking2(ctx, session, config.ranking2DisplayCount);
     });
 
   // 4. 功能开关指令（仅主人可用）
@@ -3065,7 +3199,7 @@ ctx.command('WWC驳回 <QQ:string>', '驳回昵称申请，显示QQ或原昵称'
     await _do_event_draw(ctx, session, data, config.eventStar6Threshold, config.eventStar7Threshold, config);
   });
 
-  ctx.command('WWC限时兑换 <期数> [次数]', '水汽兑换限时抽数，6星300/抽，7星450/抽，单次1-40')
+  ctx.command('WWC限时兑换 <期数或6/7> [次数]', '水汽兑换限时抽数，期数兑对应卡池或用6/7直接兑6星/7星抽数，6星300/抽，7星450/抽，单次1-40')
   .alias('wwc限时兑换')
   .alias('WWC限时换抽')
   .action(async (argv, code: string, count?: string) => { // count声明为string | undefined，无数字默认值

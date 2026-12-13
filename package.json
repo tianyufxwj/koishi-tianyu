@@ -1,7 +1,7 @@
 {
   "name": "koishi-plugin-xxck-1",
   "description": "抽卡系统|完整指令说明见readme",
-  "version": "0.3.14",
+  "version": "0.3.21",
   "main": "lib/index.js",
   "typings": "lib/index.d.ts",
   "files": [
