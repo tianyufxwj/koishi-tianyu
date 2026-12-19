@@ -9,6 +9,14 @@
     "dist"
   ],
   "license": "MIT",
+  "homepage": "https://github.com/tianyufxwj/koishi-tianyu/tree/xxck-1#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tianyufxwj/koishi-tianyu.git"
+  },
+  "bugs": {
+    "url": "https://github.com/tianyufxwj/koishi-tianyu/issues"
+  },
   "scripts": {},
   "keywords": [
     "chatbot",
