@@ -1,4 +1,7 @@
-// fanlist.ts
+/**
+ * fanlist.ts —— 双龙牌番型定义与胡牌检测
+ * 包含：大小番型、单牌组番型、倍率计算、胡牌判定、大番推演
+ */
 export type FlowerLevel = {
     0: number
     1: number
@@ -26,6 +29,14 @@ export interface Group {
   isAnGang: boolean      // 是否暗杠
   isSelfMake: boolean    // 是否自摸形成（无吃碰明杠）
   type: "kezi" | "shunzi" | "tonghua" // 牌组类型
+  /**
+   * 是否为胡牌时由手牌临时拆出的牌组（非对局中已成型/亮出的牌组）。
+   * 视频口径：牌组长度番型（三元/四海…）只对已成型牌组生效，
+   * 胡牌时才从手牌拼出的牌组不计牌组长度番。
+   */
+  isHandGroup?: boolean
+  /** 算番方案枚举时锁定的牌组角色（同花刻既可当同花组也可当刻子组，按方案分别判定） */
+  forceRole?: "kezi" | "shunzi" | "tonghua"
 }
 
 // 番型检测只读视图，只需要读取用到的字段，同时兼容正式Group / TempGroup
@@ -37,6 +48,8 @@ interface IPlayerReadView {
     cards: Card[]
     isAnGang: boolean
     isSelfMake: boolean
+    isHandGroup?: boolean
+    forceRole?: "kezi" | "shunzi" | "tonghua"
   }>
   flowerLevel?:FlowerLevel
 }
@@ -93,6 +106,8 @@ export type HuDetectResult = {
   canHu: boolean
   maxMulti: number | null
   hitBig: FanItem[] | null
+  /** 同一手牌同时命中的全部大番（跨解释方案并集，按大番优先级排序；用于大番特效卡分屏展示） */
+  hitBigAll?: FanItem[]
   hitSmall: FanItem[] | null
   groupHitSingles: Array<{ groupId: number; fans: FanItem[]; product: number }> | null
   futureAvailableBigFans: FanItem[] | null
@@ -106,20 +121,51 @@ const IS_BIG_POINT = (r: number) => r > 9
 const IS_ODD = (r: number) => r % 2 === 1
 const IS_EVEN = (r: number) => r % 2 === 0
 
+/**
+ * 能否参与牌组/对子组合（有无"牌面点数"）：
+ * 普通牌与癞子（万能牌）可以；改色/机会在规则中**没有点数**，既不能作真实牌、
+ * 也不能当万能牌，一律不可参与任何对子或牌组。
+ */
+export function isCombinableCard(c: Card): boolean {
+  return c.func !== 'chance' && c.func !== 'changeColor'
+}
+
+/**
+ * 两张牌能否构成对子（改色/机会无点数不可成对；癞子万能可补任意对）
+ */
+function isDuiPair(c1: Card, c2: Card): boolean {
+  if (!isCombinableCard(c1) || !isCombinableCard(c2)) return false
+  return (c1.func === 'lai' || c2.func === 'lai') || (c1.rank === c2.rank)
+}
+
 // 判断是否顺子（点数连续，癞子万能）
 export function isShunziCards(cards: Card[]): boolean {
+  // 改色/机会无点数，出现即不可能成顺
+  if (cards.some(c => !isCombinableCard(c))) return false;
   const real = cards.filter(c => c.func !== 'lai');
-  if (real.length === 0) return true; // 全癞子视为顺子
-  const ranks = real.map(c => c.rank).sort((a, b) => a - b);
-  const min = ranks[0];
-  const max = ranks[ranks.length - 1];
-  const gapNeed = (max - min + 1) - real.length;
   const laiCount = cards.length - real.length;
-  return gapNeed >= 0 && gapNeed <= laiCount;
+  // 全癞子视为顺子
+  if (real.length === 0) return true;
+
+  const ranks = real.map(c => c.rank);
+  // 检查是否有重复点数（顺子不允许重复）
+  const uniqueRanks = new Set(ranks);
+  if (uniqueRanks.size !== ranks.length) return false;
+
+  const sorted = [...uniqueRanks].sort((a, b) => a - b);
+  const min = sorted[0];
+  const max = sorted[sorted.length - 1];
+  const needLen = max - min + 1;          // 理论需要的连续点数个数
+  const needLai = needLen - sorted.length; // 缺少的点数个数（需要用癞子补）
+
+  // 所需癞子数必须在可用范围内，并且总牌数必须等于实际点数个数 + 癞子数（因为每个点数只能用一次）
+  return needLai >= 0 && needLai <= laiCount && cards.length === sorted.length + laiCount;
 }
 
 // 判断是否刻子（点数相同，癞子万能）
 export function isKeziCards(cards: Card[]): boolean {
+  // 改色/机会无点数，出现即不可能成刻
+  if (cards.some(c => !isCombinableCard(c))) return false;
   const real = cards.filter(c => c.func !== 'lai');
   if (real.length === 0) return true;
   const r0 = real[0].rank;
@@ -128,17 +174,88 @@ export function isKeziCards(cards: Card[]): boolean {
 
 // 判断是否同花（花色相同，癞子万能）
 export function isTonghuaCards(cards: Card[]): boolean {
+  // 改色/机会无点数（机会花色为 undefined），出现即不可能成同花
+  if (cards.some(c => !isCombinableCard(c))) return false;
   const real = cards.filter(c => c.func !== 'lai');
   if (real.length === 0) return true;
   const s0 = real[0].suit!;
   return real.every(c => c.suit === s0);
 }
 /**
+ * 起杠判定牌：牌组长度>=4时只判定起杠的4张，否则整组；保留癞子（万能牌）信息
+ */
+export function getJudgeRawCards(group: { cards: Card[] }): Card[] {
+  return group.cards.length >= 4 ? group.cards.slice(0, 4) : [...group.cards]
+}
+
+/**
  * 杠只取起杠4张；普通牌组取全部；过滤癞子
  */
 function getJudgeCards(group: Group): Card[] {
-  const arr = group.cards.length >= 4 ? group.cards.slice(0, 4) : [...group.cards]
-  return arr.filter(c => c.func !== "lai")
+  return getJudgeRawCards(group).filter(c => c.func !== "lai")
+}
+
+function hasNonCombinable(cards: Card[]): boolean {
+  return cards.some(c => !isCombinableCard(c))
+}
+
+/**
+ * 牌组角色判定（视频口径）：
+ * - 同花刻（同花色且同点数，如 9999♦）在算番时有两种解释：当「同花牌组」或当「刻子牌组」，
+ *   由 calcHuRate 分别枚举方案（forceRole 锁定角色）。
+ * - 未锁定角色时（大番推演等）按牌面本身允许全部成立角色。
+ */
+function isKeziRole(group: { cards: Card[]; forceRole?: string }): boolean {
+  if (group.forceRole) return group.forceRole === 'kezi' && isKeziCards(group.cards)
+  return isKeziCards(group.cards)
+}
+function isTonghuaRole(group: { cards: Card[]; forceRole?: string }): boolean {
+  if (group.forceRole) return group.forceRole === 'tonghua' && isTonghuaCards(group.cards)
+  return isTonghuaCards(group.cards)
+}
+
+/**
+ * 判定牌组（起杠判定牌）在癞子万能下是否为刻子；
+ * rank=null 表示起杠判定牌全为癞子（可任取点数）
+ */
+function judgeKezi(group: { cards: Card[]; forceRole?: string }): { ok: boolean; rank: number | null } {
+  if (!isKeziRole(group)) return { ok: false, rank: null }
+  const raw = getJudgeRawCards(group)
+  if (raw.length === 0 || hasNonCombinable(raw)) return { ok: false, rank: null }
+  if (!isKeziCards(raw)) return { ok: false, rank: null }
+  const real = raw.filter(c => c.func !== 'lai')
+  return { ok: true, rank: real.length > 0 ? real[0].rank : null }
+}
+
+/**
+ * 判定牌可构成的所有顺子点数窗口（窗口长度=牌数，点数范围5~14，癞子补缺）
+ */
+function shunziWindows(cards: Card[]): number[][] {
+  if (cards.length === 0 || hasNonCombinable(cards)) return []
+  if (!isShunziCards(cards)) return []
+  const real = cards.filter(c => c.func !== 'lai').map(c => c.rank)
+  const len = cards.length
+  const res: number[][] = []
+  for (let start = 5; start + len - 1 <= 14; start++) {
+    const end = start + len - 1
+    if (real.every(r => r >= start && r <= end)) {
+      const win: number[] = []
+      for (let v = start; v <= end; v++) win.push(v)
+      res.push(win)
+    }
+  }
+  return res
+}
+
+/** 获取对子原型牌（含癞子）；无对子返回 null */
+export function getDuiPairCards(hand: Card[]): Card[] | null {
+  const len = hand.length
+  for (let i = 0; i < len; i++) {
+    for (let j = i + 1; j < len; j++) {
+      if (isDuiPair(hand[i], hand[j])) return [hand[i], hand[j]]
+    }
+  }
+  return null
 }
 
 /**
@@ -174,8 +291,7 @@ function getDuiZiRank(hand: Card[]): number | null {
     for (let j = i + 1; j < len; j++) {
       const c1 = hand[i]
       const c2 = hand[j]
-      const isDui = (c1.func === "lai" || c2.func === "lai") || (c1.rank === c2.rank)
-      if (isDui) {
+      if (isDuiPair(c1, c2)) {
         if (c1.func === "lai" || c2.func === "lai") return LAI_DUI_RANK
         return c1.rank
       }
@@ -193,8 +309,7 @@ function getDuiRealCards(hand: Card[]): Card[] | null  {
     for (let j = i + 1; j < len; j++) {
       const c1 = hand[i]
       const c2 = hand[j]
-      const isDui = (c1.func === "lai" || c2.func === "lai") || (c1.rank === c2.rank)
-      if (isDui) {
+      if (isDuiPair(c1, c2)) {
         return [c1, c2].filter(c => c.func !== "lai")
       }
     }
@@ -205,6 +320,8 @@ function getDuiRealCards(hand: Card[]): Card[] | null  {
 // ---------------- 3张牌组校验：刻子 / 顺子 / 同花 ----------------
 function canBeKeZi3(cards: Card[]): boolean {
   if (cards.length !== 3) return false
+  // 改色/机会无点数，出现即不可能成刻
+  if (cards.some(c => !isCombinableCard(c))) return false
   const real = extractReal(cards)
   if (real.length === 0) return true
   const r0 = real[0].rank
@@ -212,19 +329,13 @@ function canBeKeZi3(cards: Card[]): boolean {
 }
 
 function canBeShunZi3(cards: Card[]): boolean {
-  if (cards.length !== 3) return false
-  const real = extractReal(cards)
-  if (real.length === 0) return true
-  const ranks = real.map(c => c.rank).sort((a, b) => a - b)
-  const min = ranks[0]
-  const max = ranks[ranks.length - 1]
-  const gapNeed = (max - min + 1) - real.length
-  const laiCount = 3 - real.length
-  return gapNeed >= 0 && gapNeed <= laiCount
+  return isShunziCards(cards);
 }
 
 function canBeTongHua3(cards: Card[]): boolean {
   if (cards.length !== 3) return false
+  // 改色/机会无点数（机会花色 undefined），出现即不可能成同花
+  if (cards.some(c => !isCombinableCard(c))) return false
   const real = extractReal(cards)
   if (real.length === 0) return true
   const s0 = real[0].suit
@@ -238,6 +349,8 @@ function isValidThreeGroup(cards: Card[]): boolean {
 // ---------------- 对子枚举 ----------------
 type DuiCandidate = {
   restHand: Card[]
+  /** 组成对子的2张牌（可能含癞子） */
+  pairCards: Card[]
   duiRank: number
 }
 
@@ -249,9 +362,9 @@ function enumerateDuiCandidates(hand: Card[]): DuiCandidate[] {
     for (let j = i + 1; j < len; j++) {
       const c1 = hand[i]
       const c2 = hand[j]
-      const isDui = (c1.func === "lai" || c2.func === "lai") || (c1.rank === c2.rank)
-      if (!isDui) continue
+      if (!isDuiPair(c1, c2)) continue
 
+      const pair = [c1, c2]
       const rest = hand.filter((_, idx) => idx !== i && idx !== j)
       let duiRank: number
       if (c1.func === "lai" || c2.func === "lai") {
@@ -259,10 +372,12 @@ function enumerateDuiCandidates(hand: Card[]): DuiCandidate[] {
       } else {
         duiRank = c1.rank
       }
-      const key = rest.map(x => `${x.rank}_${x.func ?? "null"}`).join(",") + "|" + duiRank
+      const pairKey = pair.map(x => `${x.rank}_${x.suit ?? "x"}_${x.func ?? "null"}`).join(",")
+      const restKey = rest.map(x => `${x.rank}_${x.suit ?? "x"}_${x.func ?? "null"}`).join(",")
+      const key = `${pairKey}|${restKey}|${duiRank}`
       if (!seen.has(key)) {
         seen.add(key)
-        result.push({ restHand: rest, duiRank })
+        result.push({ restHand: rest, pairCards: pair, duiRank })
       }
     }
   }
@@ -270,35 +385,120 @@ function enumerateDuiCandidates(hand: Card[]): DuiCandidate[] {
 }
 
 // ========== 大番型定义 ==========
+const ALL_RANKS = [5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
+
+/** 取牌组全部牌判定是否为刻子（癞子万能）；用于未注明"只判定起杠4张"的小番型 */
+function fullKeziRank(group: { cards: Card[]; forceRole?: string }): { ok: boolean; rank: number | null } {
+  if (!isKeziRole(group)) return { ok: false, rank: null }
+  const cards = group.cards
+  if (cards.length === 0 || hasNonCombinable(cards)) return { ok: false, rank: null }
+  if (!isKeziCards(cards)) return { ok: false, rank: null }
+  const real = cards.filter(c => c.func !== 'lai')
+  return { ok: true, rank: real.length > 0 ? real[0].rank : null }
+}
+
+/** 刻子点数是否满足条件（全癞子可任取点数视为满足） */
+function rankSatisfies(rank: number | null, cond: (r: number) => boolean): boolean {
+  return rank === null || cond(rank)
+}
+
+/** 对子点数是否满足条件（无对子返回 false；癞子对子可任取点数视为满足） */
+function duiSatisfies(hand: Card[], cond: (r: number) => boolean): boolean {
+  const pair = getDuiPairCards(hand)
+  if (!pair) return false
+  const real = pair.filter(c => c.func !== 'lai')
+  if (real.length === 0) return true
+  return cond(real[0].rank)
+}
+
+/**
+ * 花色龙大番（黑龙/绯龙/赤龙/青龙）的对子条件：
+ * 视频有改色第47手：手牌 癞888 + 摸 K♦，对子 K♦+癞（点数大）仍计 绯龙舞云28（对子含癞视为万能满足点数条件）。
+ */
+function duiSatisfiesLaiWildcard(hand: Card[], cond: (r: number) => boolean): boolean {
+  const pair = getDuiPairCards(hand)
+  if (!pair) return false
+  if (pair.some(c => c.func === 'lai')) return true
+  return cond(pair[0].rank)
+}
+
+/** 两个刻子牌组+对子（hand=null 时跳过对子校验）是否都满足点数条件 */
+function bothKeziPointCheck(groups: IPlayerReadView['groups'], cond: (r: number) => boolean, hand: Card[] | null): boolean {
+  const [g1, g2] = groups
+  if (!g1 || !g2) return false
+  const k1 = judgeKezi(g1)
+  const k2 = judgeKezi(g2)
+  if (!k1.ok || !k2.ok) return false
+  if (!rankSatisfies(k1.rank, cond) || !rankSatisfies(k2.rank, cond)) return false
+  if (hand === null) return true
+  return duiSatisfies(hand, cond)
+}
+
+/** 两个顺子牌组（起杠4张）的合法窗口是否存在满足 relation 的组合 */
+function shunziPairExists(g1: { cards: Card[] }, g2: { cards: Card[] }, relation: (w1: number[], w2: number[]) => boolean): boolean {
+  const w1 = shunziWindows(getJudgeRawCards(g1))
+  if (w1.length === 0) return false
+  const w2 = shunziWindows(getJudgeRawCards(g2))
+  if (w2.length === 0) return false
+  for (const a of w1) for (const b of w2) if (relation(a, b)) return true
+  return false
+}
+
+/** 同花牌组（起杠4张）是否可全为指定花色（癞子万能） */
+function groupSuitAll(group: { cards: Card[] }, suit: number): boolean {
+  const raw = getJudgeRawCards(group)
+  if (raw.length === 0 || hasNonCombinable(raw)) return false
+  return raw.every(c => c.func === 'lai' || c.suit === suit)
+}
+
+/**
+ * 大番型（黑龙降世/绯龙舞云/赤龙生焰/青龙御风）中的「某花色的同花牌组」。
+ * 视频口径：刻子/同花刻牌组不能借“花色相同”兼任同花牌组（如 KKK+癞 不计黑龙降世），
+ * 同花牌组须为同花（或同花顺）而非刻子组。
+ */
+function groupTonghuaSuit(group: { cards: Card[]; type?: string; isHandGroup?: boolean; forceRole?: string }, suit: number): boolean {
+  // 有改色第47手视频：已成型「同花刻x4 9999♦」作为「方块同花牌组」时计 绯龙舞云；
+  // 但胡牌时才从手牌临时拼出的牌组不能充当大番的“同花牌组”（无改色终局 KKK+癞 不计黑龙降世）。
+  // 同花刻当刻子组解释时（forceRole=kezi）不能同时充当同花牌组。
+  if (group.isHandGroup) return false
+  if (!isTonghuaRole(group)) return false
+  return groupSuitAll(group, suit)
+}
+
+/** 顺子牌组（起杠4张）是否存在"全为大点/全为小点"的顺子解释 */
+function shunziWithPointCond(group: { cards: Card[] }, cond: (r: number) => boolean): boolean {
+  return shunziWindows(getJudgeRawCards(group)).some(w => w.every(cond))
+}
+
 export const bigFans: FanItem[] = [
   {
     name: "神威大天龙",
     rate: 48,
     type: "big",
     check(game, player) {
-      const duiRank = getDuiZiRank(player.hand)
-      if (duiRank === null) return false
-      const g = player.groups[0]
-      if (!g) return false
-      const jc = getJudgeCards(g as Group)
-      if (jc.length < 4) return false
-      const baseRanks = jc.map(c => getBaseRank(c))
-      if (!baseRanks.every(r => r === baseRanks[0])) return false
-
-      const sumGroups = player.groups.flatMap(gr => getJudgeCards(gr as Group))
-        .reduce((s, c) => s + getBaseRank(c),0)
-      const sumHand = getDuiRealCards(player.hand)!
-        .reduce((s, c) => s + getBaseRank(c), 0)
-      const total = sumGroups + sumHand
+      if (getDuiZiRank(player.hand) === null) return false
+      // AAA刻子牌组（至少4张，即杠；起杠4张判定，癞子万能）+ 全牌点数总和>120
+      const hasAKeziGang = player.groups.some(g => {
+        if (g.cards.length < 4) return false
+        const k = judgeKezi(g)
+        return k.ok && rankSatisfies(k.rank, r => r === 14)
+      })
+      if (!hasAKeziGang) return false
+      let total = 0
+      for (const g of player.groups) {
+        for (const c of getJudgeRawCards(g)) total += c.func === 'lai' ? 14 : c.rank
+      }
+      const pair = getDuiPairCards(player.hand)
+      if (!pair) return false
+      for (const c of pair) total += c.func === 'lai' ? 14 : c.rank
       return total > 120
     },
     checkWithoutDui(game, player) {
-      const g = player.groups[0]
-      if (!g) return false
-      const jc = getJudgeCards(g as Group)
-      if (jc.length < 4) return false
-      const baseRanks = jc.map(c => getBaseRank(c))
-      return baseRanks.every(r => r === baseRanks[0])
+      return player.groups.some(g => {
+        if (g.cards.length < 4) return false
+        const k = judgeKezi(g)
+        return k.ok && rankSatisfies(k.rank, r => r === 14)
+      })
     }
   },
   {
@@ -306,30 +506,21 @@ export const bigFans: FanItem[] = [
     rate: 88,
     type: "big",
     check(game, player) {
-      const duiRank = getDuiZiRank(player.hand)
-      if (duiRank === null) return false
+      if (getDuiZiRank(player.hand) === null) return false
       const [g1, g2] = player.groups
       if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const r1List = j1.map(c => getBaseRank(c))
-      const r2List = j2.map(c => getBaseRank(c))
-      if (!(r1List.every(r => r === r1List[0]) && r2List.every(r => r === r2List[0]))) return false
-      const r1 = r1List[0]
-      const r2 = r2List[0]
-      return (r1 === 5 && r2 === 14) || (r1 === 14 && r2 === 5)
+      const k1 = judgeKezi(g1), k2 = judgeKezi(g2)
+      if (!k1.ok || !k2.ok) return false
+      const vals = (r: number | null) => r === null ? [5, 14] : [r]
+      return vals(k1.rank).some(a => vals(k2.rank).some(b => (a === 5 && b === 14) || (a === 14 && b === 5)))
     },
     checkWithoutDui(game, player) {
       const [g1, g2] = player.groups
       if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const r1List = j1.map(c => getBaseRank(c))
-      const r2List = j2.map(c => getBaseRank(c))
-      if (!(r1List.every(r => r === r1List[0]) && r2List.every(r => r === r2List[0]))) return false
-      const r1 = r1List[0]
-      const r2 = r2List[0]
-      return (r1 === 5 && r2 === 14) || (r1 === 14 && r2 === 5)
+      const k1 = judgeKezi(g1), k2 = judgeKezi(g2)
+      if (!k1.ok || !k2.ok) return false
+      const vals = (r: number | null) => r === null ? [5, 14] : [r]
+      return vals(k1.rank).some(a => vals(k2.rank).some(b => (a === 5 && b === 14) || (a === 14 && b === 5)))
     }
   },
   {
@@ -337,33 +528,11 @@ export const bigFans: FanItem[] = [
     rate: 40,
     type: "big",
     check(game, player) {
-      const duiRank = getDuiZiRank(player.hand)
-      if (duiRank === null) return false
-      const [g1, g2] = player.groups
-      if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const r1List = j1.map(c => getBaseRank(c))
-      const r2List = j2.map(c => getBaseRank(c))
-      if (!(r1List.every(r => r === r1List[0]) && r2List.every(r => r === r2List[0]))) return false
-      const r1 = r1List[0]
-      const r2 = r2List[0]
-      const duiReal = getDuiRealCards(player.hand)
-      if (!duiReal || duiReal.length === 0) return true
-      const dr = getBaseRank(duiReal[0])
-      return IS_ODD(r1) && IS_ODD(r2) && IS_ODD(dr)
+      if (getDuiZiRank(player.hand) === null) return false
+      return bothKeziPointCheck(player.groups, IS_ODD, player.hand)
     },
     checkWithoutDui(game, player) {
-      const [g1, g2] = player.groups
-      if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const r1List = j1.map(c => getBaseRank(c))
-      const r2List = j2.map(c => getBaseRank(c))
-      if (!(r1List.every(r => r === r1List[0]) && r2List.every(r => r === r2List[0]))) return false
-      const r1 = r1List[0]
-      const r2 = r2List[0]
-      return IS_ODD(r1) && IS_ODD(r2)
+      return bothKeziPointCheck(player.groups, IS_ODD, null)
     }
   },
   {
@@ -371,33 +540,11 @@ export const bigFans: FanItem[] = [
     rate: 40,
     type: "big",
     check(game, player) {
-      const duiRank = getDuiZiRank(player.hand)
-      if (duiRank === null) return false
-      const [g1, g2] = player.groups
-      if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const r1List = j1.map(c => getBaseRank(c))
-      const r2List = j2.map(c => getBaseRank(c))
-      if (!(r1List.every(r => r === r1List[0]) && r2List.every(r => r === r2List[0]))) return false
-      const r1 = r1List[0]
-      const r2 = r2List[0]
-      const duiReal = getDuiRealCards(player.hand)
-      if (!duiReal || duiReal.length === 0) return true
-      const dr = getBaseRank(duiReal[0])
-      return IS_EVEN(r1) && IS_EVEN(r2) && IS_EVEN(dr)
+      if (getDuiZiRank(player.hand) === null) return false
+      return bothKeziPointCheck(player.groups, IS_EVEN, player.hand)
     },
     checkWithoutDui(game, player) {
-      const [g1, g2] = player.groups
-      if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const r1List = j1.map(c => getBaseRank(c))
-      const r2List = j2.map(c => getBaseRank(c))
-      if (!(r1List.every(r => r === r1List[0]) && r2List.every(r => r === r2List[0]))) return false
-      const r1 = r1List[0]
-      const r2 = r2List[0]
-      return IS_EVEN(r1) && IS_EVEN(r2)
+      return bothKeziPointCheck(player.groups, IS_EVEN, null)
     }
   },
   {
@@ -405,33 +552,11 @@ export const bigFans: FanItem[] = [
     rate: 32,
     type: "big",
     check(game, player) {
-      const duiRank = getDuiZiRank(player.hand)
-      if (duiRank === null) return false
-      const [g1, g2] = player.groups
-      if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const r1List = j1.map(c => getBaseRank(c))
-      const r2List = j2.map(c => getBaseRank(c))
-      if (!(r1List.every(r => r === r1List[0]) && r2List.every(r => r === r2List[0]))) return false
-      const r1 = r1List[0]
-      const r2 = r2List[0]
-      const duiReal = getDuiRealCards(player.hand)
-      if (!duiReal || duiReal.length === 0) return true
-      const dr = getBaseRank(duiReal[0])
-      return IS_SMALL_POINT(r1) && IS_SMALL_POINT(r2) && IS_SMALL_POINT(dr)
+      if (getDuiZiRank(player.hand) === null) return false
+      return bothKeziPointCheck(player.groups, IS_SMALL_POINT, player.hand)
     },
     checkWithoutDui(game, player) {
-      const [g1, g2] = player.groups
-      if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const r1List = j1.map(c => getBaseRank(c))
-      const r2List = j2.map(c => getBaseRank(c))
-      if (!(r1List.every(r => r === r1List[0]) && r2List.every(r => r === r2List[0]))) return false
-      const r1 = r1List[0]
-      const r2 = r2List[0]
-      return IS_SMALL_POINT(r1) && IS_SMALL_POINT(r2)
+      return bothKeziPointCheck(player.groups, IS_SMALL_POINT, null)
     }
   },
   {
@@ -439,133 +564,79 @@ export const bigFans: FanItem[] = [
     rate: 32,
     type: "big",
     check(game, player) {
-      const duiRank = getDuiZiRank(player.hand)
-      if (duiRank === null) return false
-      const [g1, g2] = player.groups
-      if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const r1List = j1.map(c => getBaseRank(c))
-      const r2List = j2.map(c => getBaseRank(c))
-      if (!(r1List.every(r => r === r1List[0]) && r2List.every(r => r === r2List[0]))) return false
-      const r1 = r1List[0]
-      const r2 = r2List[0]
-      const duiReal = getDuiRealCards(player.hand)
-      if (!duiReal || duiReal.length === 0) return true
-      const dr = getBaseRank(duiReal[0])
-      return IS_BIG_POINT(r1) && IS_BIG_POINT(r2) && IS_BIG_POINT(dr)
+      if (getDuiZiRank(player.hand) === null) return false
+      return bothKeziPointCheck(player.groups, IS_BIG_POINT, player.hand)
     },
     checkWithoutDui(game, player) {
-      const [g1, g2] = player.groups
-      if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const r1List = j1.map(c => getBaseRank(c))
-      const r2List = j2.map(c => getBaseRank(c))
-      if (!(r1List.every(r => r === r1List[0]) && r2List.every(r => r === r2List[0]))) return false
-      const r1 = r1List[0]
-      const r2 = r2List[0]
-      return IS_BIG_POINT(r1) && IS_BIG_POINT(r2)
+      return bothKeziPointCheck(player.groups, IS_BIG_POINT, null)
     }
   },
   {
-  name: "神龙摆尾",
-  rate: 40,
-  type: "big",
-  check(game, player) {
-    const duiRank = getDuiZiRank(player.hand)
-    if (duiRank === null) return false
-    const [g1, g2] = player.groups
-    if (!g1 || !g2) return false
-    const j1 = getJudgeCards(g1 as Group)
-    const j2 = getJudgeCards(g2 as Group)
-    if (!isShunziCards(j1) || !isShunziCards(j2)) return false
-    const s1 = j1.map(c => getBaseRank(c)).sort((a, b) => a - b)
-    const s2 = j2.map(c => getBaseRank(c)).sort((a, b) => a - b)
-    const min1 = s1[0], max1 = s1[s1.length - 1]
-    const min2 = s2[0], max2 = s2[s2.length - 1]
-    const connect = (max1 + 1 === min2) || (max2 + 1 === min1)
-    if (!connect) return false
-    const duiReal = getDuiRealCards(player.hand)
-    if (!duiReal || duiReal.length === 0) return true
-    return IS_ODD(getBaseRank(duiReal[0]))
+    name: "神龙摆尾",
+    rate: 40,
+    type: "big",
+    check(game, player) {
+      if (getDuiZiRank(player.hand) === null) return false
+      const [g1, g2] = player.groups
+      if (!g1 || !g2 || g1.type !== 'shunzi' || g2.type !== 'shunzi') return false
+      const connect = shunziPairExists(g1, g2, (a, b) =>
+        a[a.length - 1] + 1 === b[0] || b[b.length - 1] + 1 === a[0])
+      if (!connect) return false
+      return duiSatisfies(player.hand, IS_ODD)
+    },
+    checkWithoutDui(game, player) {
+      const [g1, g2] = player.groups
+      if (!g1 || !g2 || g1.type !== 'shunzi' || g2.type !== 'shunzi') return false
+      return shunziPairExists(g1, g2, (a, b) =>
+        a[a.length - 1] + 1 === b[0] || b[b.length - 1] + 1 === a[0])
+    }
   },
-  checkWithoutDui(game, player) {
-    const [g1, g2] = player.groups
-    if (!g1 || !g2) return false
-    const j1 = getJudgeCards(g1 as Group)
-    const j2 = getJudgeCards(g2 as Group)
-    if (!isShunziCards(j1) || !isShunziCards(j2)) return false
-    const s1 = j1.map(c => getBaseRank(c)).sort((a, b) => a - b)
-    const s2 = j2.map(c => getBaseRank(c)).sort((a, b) => a - b)
-    const min1 = s1[0], max1 = s1[s1.length - 1]
-    const min2 = s2[0], max2 = s2[s2.length - 1]
-    return (max1 + 1 === min2) || (max2 + 1 === min1)
-  }
-},
   {
-  name: "双龙戏珠",
-  rate: 32,
-  type: "big",
-  check(game, player) {
-    const duiRank = getDuiZiRank(player.hand)
-    if (duiRank === null) return false
-    const [g1, g2] = player.groups
-    if (!g1 || !g2) return false
-    const j1 = getJudgeCards(g1 as Group)
-    const j2 = getJudgeCards(g2 as Group)
-    if (!isShunziCards(j1) || !isShunziCards(j2)) return false
-    const s1 = j1.map(c => getBaseRank(c)).sort((a, b) => a - b)
-    const s2 = j2.map(c => getBaseRank(c)).sort((a, b) => a - b)
-    const min1 = s1[0], max1 = s1[s1.length - 1]
-    const min2 = s2[0], max2 = s2[s2.length - 1]
-    if (!(min1 === min2 && max1 === max2)) return false
-    const duiReal = getDuiRealCards(player.hand)
-    if (!duiReal || duiReal.length === 0) return true
-    return IS_EVEN(getBaseRank(duiReal[0]))
+    name: "双龙戏珠",
+    rate: 32,
+    type: "big",
+    check(game, player) {
+      if (getDuiZiRank(player.hand) === null) return false
+      const [g1, g2] = player.groups
+      if (!g1 || !g2 || g1.type !== 'shunzi' || g2.type !== 'shunzi') return false
+      const same = shunziPairExists(g1, g2, (a, b) => a.length === b.length && a[0] === b[0])
+      if (!same) return false
+      return duiSatisfies(player.hand, IS_EVEN)
+    },
+    checkWithoutDui(game, player) {
+      const [g1, g2] = player.groups
+      if (!g1 || !g2 || g1.type !== 'shunzi' || g2.type !== 'shunzi') return false
+      return shunziPairExists(g1, g2, (a, b) => a.length === b.length && a[0] === b[0])
+    }
   },
-  checkWithoutDui(game, player) {
-    const [g1, g2] = player.groups
-    if (!g1 || !g2) return false
-    const j1 = getJudgeCards(g1 as Group)
-    const j2 = getJudgeCards(g2 as Group)
-    if (!isShunziCards(j1) || !isShunziCards(j2)) return false
-    const s1 = j1.map(c => getBaseRank(c)).sort((a, b) => a - b)
-    const s2 = j2.map(c => getBaseRank(c)).sort((a, b) => a - b)
-    const min1 = s1[0], max1 = s1[s1.length - 1]
-    const min2 = s2[0], max2 = s2[s2.length - 1]
-    return min1 === min2 && max1 === max2
-  }
-},
   {
     name: "黑龙降世",
     rate: 28,
     type: "big",
     check(game, player) {
-      const duiRank = getDuiZiRank(player.hand)
-      if (duiRank === null) return false
+      if (getDuiZiRank(player.hand) === null) return false
       const [g1, g2] = player.groups
       if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const isSpadeAll = j1.every(c => c.suit === 0) || j2.every(c => c.suit === 0)
-      if (!isSpadeAll) return false
-      const ke = (j1.every(c => getBaseRank(c) === getBaseRank(j1[0]))) ? j1 : j2
-      if (!ke.every(c => getBaseRank(c) === getBaseRank(ke[0]))) return false
-      if (!IS_BIG_POINT(getBaseRank(ke[0]))) return false
-      const duiReal = getDuiRealCards(player.hand)
-      if (!duiReal || duiReal.length === 0) return true
-      return IS_BIG_POINT(getBaseRank(duiReal[0]))
+      const gs = [g1, g2]
+      for (let i = 0; i < 2; i++) {
+        const spadeGroup = gs[i], keGroup = gs[1 - i]
+        if (!groupTonghuaSuit(spadeGroup, 0)) continue
+        const k = judgeKezi(keGroup)
+        if (!k.ok || !rankSatisfies(k.rank, IS_BIG_POINT)) continue
+        if (duiSatisfiesLaiWildcard(player.hand, IS_BIG_POINT)) return true
+      }
+      return false
     },
     checkWithoutDui(game, player) {
       const [g1, g2] = player.groups
       if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const isSpadeAll = j1.every(c => c.suit === 0) || j2.every(c => c.suit === 0)
-      if (!isSpadeAll) return false
-      const ke = (j1.every(c => getBaseRank(c) === getBaseRank(j1[0]))) ? j1 : j2
-      return ke.every(c => getBaseRank(c) === getBaseRank(ke[0])) && IS_BIG_POINT(getBaseRank(ke[0]))
+      const gs = [g1, g2]
+      for (let i = 0; i < 2; i++) {
+        if (!groupTonghuaSuit(gs[i], 0)) continue
+        const k = judgeKezi(gs[1 - i])
+        if (k.ok && rankSatisfies(k.rank, IS_BIG_POINT)) return true
+      }
+      return false
     }
   },
   {
@@ -573,112 +644,101 @@ export const bigFans: FanItem[] = [
     rate: 28,
     type: "big",
     check(game, player) {
-      const duiRank = getDuiZiRank(player.hand)
-      if (duiRank === null) return false
+      if (getDuiZiRank(player.hand) === null) return false
       const [g1, g2] = player.groups
       if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const isDiamondAll = j1.every(c => c.suit === 1) || j2.every(c => c.suit === 1)
-      if (!isDiamondAll) return false
-      const ke = (j1.every(c => getBaseRank(c) === getBaseRank(j1[0]))) ? j1 : j2
-      if (!ke.every(c => getBaseRank(c) === getBaseRank(ke[0]))) return false
-      if (!IS_SMALL_POINT(getBaseRank(ke[0]))) return false
-      const duiReal = getDuiRealCards(player.hand)
-      if (!duiReal || duiReal.length === 0) return true
-      return IS_SMALL_POINT(getBaseRank(duiReal[0]))
+      const gs = [g1, g2]
+      for (let i = 0; i < 2; i++) {
+        const diamondGroup = gs[i], keGroup = gs[1 - i]
+        if (!groupTonghuaSuit(diamondGroup, 1)) continue
+        const k = judgeKezi(keGroup)
+        if (!k.ok || !rankSatisfies(k.rank, IS_SMALL_POINT)) continue
+        if (duiSatisfiesLaiWildcard(player.hand, IS_SMALL_POINT)) return true
+      }
+      return false
     },
     checkWithoutDui(game, player) {
       const [g1, g2] = player.groups
       if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const isDiamondAll = j1.every(c => c.suit === 1) || j2.every(c => c.suit === 1)
-      if (!isDiamondAll) return false
-      const ke = (j1.every(c => getBaseRank(c) === getBaseRank(j1[0]))) ? j1 : j2
-      return ke.every(c => getBaseRank(c) === getBaseRank(ke[0])) && IS_SMALL_POINT(getBaseRank(ke[0]))
+      const gs = [g1, g2]
+      for (let i = 0; i < 2; i++) {
+        if (!groupTonghuaSuit(gs[i], 1)) continue
+        const k = judgeKezi(gs[1 - i])
+        if (k.ok && rankSatisfies(k.rank, IS_SMALL_POINT)) return true
+      }
+      return false
     }
   },
   {
-  name: "赤龙生焰",
-  rate: 36,
-  type: "big",
-  check(game, player) {
-    const duiRank = getDuiZiRank(player.hand)
-    if (duiRank === null) return false
-    const [g1, g2] = player.groups
-    if (!g1 || !g2) return false
-    const j1 = getJudgeCards(g1 as Group)
-    const j2 = getJudgeCards(g2 as Group)
-    const isHeart1 = j1.every(c => c.suit === 2)
-    const isHeart2 = j2.every(c => c.suit === 2)
-    if (!(isHeart1 || isHeart2)) return false
-    const shunGroup = isHeart1 ? j2 : j1
-    if (!isShunziCards(shunGroup)) return false
-    const shunRanks = shunGroup.map(c => getBaseRank(c)).sort((a,b)=>a-b)
-    const smax = shunRanks[shunRanks.length-1]
-    if (!IS_BIG_POINT(smax)) return false
-    const duiReal = getDuiRealCards(player.hand)
-    if (!duiReal || duiReal.length === 0) return true
-    return IS_BIG_POINT(getBaseRank(duiReal[0]))
+    name: "赤龙生焰",
+    rate: 36,
+    type: "big",
+    check(game, player) {
+      if (getDuiZiRank(player.hand) === null) return false
+      const [g1, g2] = player.groups
+      if (!g1 || !g2) return false
+      const gs = [g1, g2]
+      for (let i = 0; i < 2; i++) {
+        const heartGroup = gs[i], shunGroup = gs[1 - i]
+        if (!groupTonghuaSuit(heartGroup, 2)) continue
+        if (shunGroup.type !== 'shunzi') continue
+        if (!shunziWithPointCond(shunGroup, IS_BIG_POINT)) continue
+        if (duiSatisfiesLaiWildcard(player.hand, IS_BIG_POINT)) return true
+      }
+      return false
+    },
+    checkWithoutDui(game, player) {
+      const [g1, g2] = player.groups
+      if (!g1 || !g2) return false
+      const gs = [g1, g2]
+      for (let i = 0; i < 2; i++) {
+        if (!groupTonghuaSuit(gs[i], 2)) continue
+        if (gs[1 - i].type !== 'shunzi') continue
+        if (shunziWithPointCond(gs[1 - i], IS_BIG_POINT)) return true
+      }
+      return false
+    }
   },
-  checkWithoutDui(game, player) {
-    const [g1, g2] = player.groups
-    if (!g1 || !g2) return false
-    const j1 = getJudgeCards(g1 as Group)
-    const j2 = getJudgeCards(g2 as Group)
-    const isHeart1 = j1.every(c => c.suit === 2)
-    const isHeart2 = j2.every(c => c.suit === 2)
-    if (!(isHeart1 || isHeart2)) return false
-    const shunGroup = isHeart1 ? j2 : j1
-    if (!isShunziCards(shunGroup)) return false
-    const shunRanks = shunGroup.map(c => getBaseRank(c)).sort((a,b)=>a-b)
-    const smax = shunRanks[shunRanks.length-1]
-    return IS_BIG_POINT(smax)
-  }
-},
   {
     name: "青龙御风",
     rate: 36,
     type: "big",
     check(game, player) {
-      const duiRank = getDuiZiRank(player.hand)
-      if (duiRank === null) return false
+      if (getDuiZiRank(player.hand) === null) return false
       const [g1, g2] = player.groups
       if (!g1 || !g2) return false
-
-      const isClubG1 = canAllBeSuit(g1.cards,3)
-      const isClubG2 = canAllBeSuit(g2.cards,3)
-      const isClubAll = isClubG1 || isClubG2
-      if (!isClubAll) return false
-
-      const shunGroup = isClubG1 ? g2 : g1
-      const sj = getJudgeCards(shunGroup as Group)
-      const sr = sj.map(c => getBaseRank(c)).sort((a,b)=>a-b)
-      const smin = sr[0], smax = sr[sr.length-1]
-      if((smax - smin +1) !== sj.length) return false
-      if(!IS_SMALL_POINT(smin)) return false
-
-      const duiReal = getDuiRealCards(player.hand)
-      if (!duiReal || duiReal.length === 0) return true
-      return IS_SMALL_POINT(getBaseRank(duiReal[0]))
+      const gs = [g1, g2]
+      for (let i = 0; i < 2; i++) {
+        const clubGroup = gs[i], shunGroup = gs[1 - i]
+        if (!groupTonghuaSuit(clubGroup, 3)) continue
+        if (shunGroup.type !== 'shunzi') continue
+        if (!shunziWithPointCond(shunGroup, IS_SMALL_POINT)) continue
+        if (duiSatisfiesLaiWildcard(player.hand, IS_SMALL_POINT)) return true
+      }
+      return false
     },
     checkWithoutDui(game, player) {
       const [g1, g2] = player.groups
       if (!g1 || !g2) return false
-      const isClubG1 = canAllBeSuit(g1.cards,3)
-      const isClubG2 = canAllBeSuit(g2.cards,3)
-      const isClubAll = isClubG1 || isClubG2
-      if (!isClubAll) return false
-
-      const shunGroup = isClubG1 ? g2 : g1
-      const sj = getJudgeCards(shunGroup as Group)
-      const sr = sj.map(c => getBaseRank(c)).sort((a,b)=>a-b)
-      const smin = sr[0], smax = sr[sr.length-1]
-      return ((smax - smin +1) === sj.length) && IS_SMALL_POINT(smin)
+      const gs = [g1, g2]
+      for (let i = 0; i < 2; i++) {
+        if (!groupTonghuaSuit(gs[i], 3)) continue
+        if (gs[1 - i].type !== 'shunzi') continue
+        if (shunziWithPointCond(gs[1 - i], IS_SMALL_POINT)) return true
+      }
+      return false
     }
   }
 ]
+
+/** 统计两牌组+对子（均按起杠4张，癞子忽略）的真实牌 */
+function allJudgedRealCards(groups: IPlayerReadView['groups'], hand: Card[]): Card[] | null {
+  const [g1, g2] = groups
+  if (!g1 || !g2) return null
+  const pair = getDuiPairCards(hand)
+  if (!pair) return null
+  return [...getJudgeRawCards(g1), ...getJudgeRawCards(g2), ...pair].filter(c => c.func !== 'lai')
+}
 
 export const smallFans: FanItem[] = [
   {
@@ -686,23 +746,21 @@ export const smallFans: FanItem[] = [
     rate: 6,
     type: "small",
     check(game, player) {
-      const duiRank = getDuiZiRank(player.hand)
-      if (duiRank === null) return false
       const [g1, g2] = player.groups
       if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const r1List = j1.map(c=>getBaseRank(c))
-      const r2List = j2.map(c=>getBaseRank(c))
-      if (!(r1List.every(r=>r===r1List[0]) && r2List.every(r=>r===r2List[0]))) return false
-      const r1 = r1List[0]
-      const r2 = r2List[0]
-      const duiReal = getDuiRealCards(player.hand)
-      if (!duiReal || duiReal.length === 0) return false
-      const dr = getBaseRank(duiReal[0])
-      const s = new Set([r1, r2, dr])
-      const arr = Array.from(s).sort((a, b) => a - b)
-      return arr[2] - arr[0] === 2
+      if (getDuiZiRank(player.hand) === null) return false
+      const k1 = judgeKezi(g1), k2 = judgeKezi(g2)
+      if (!k1.ok || !k2.ok) return false
+      const pair = getDuiPairCards(player.hand)
+      if (!pair) return false
+      const pairReal = pair.filter(c => c.func !== 'lai')
+      const pairVals = pairReal.length > 0 ? [pairReal[0].rank] : ALL_RANKS
+      const v1 = k1.rank === null ? ALL_RANKS : [k1.rank]
+      const v2 = k2.rank === null ? ALL_RANKS : [k2.rank]
+      return v1.some(a => v2.some(b => pairVals.some(c => {
+        const arr = [a, b, c]
+        return new Set(arr).size === 3 && Math.max(...arr) - Math.min(...arr) === 2
+      })))
     }
   },
   {
@@ -710,15 +768,10 @@ export const smallFans: FanItem[] = [
     rate: 5,
     type: "small",
     check(game, player) {
-      const duiRank = getDuiZiRank(player.hand)
-      if (duiRank === null) return false
-      const [g1, g2] = player.groups
-      if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const duiReal = getDuiRealCards(player.hand)
-      const all = [...j1, ...j2, ...(duiReal ?? [])]
-      return all.every(c => IS_BIG_POINT(getBaseRank(c)))
+      if (getDuiZiRank(player.hand) === null) return false
+      const reals = allJudgedRealCards(player.groups, player.hand)
+      if (!reals) return false
+      return reals.every(c => IS_BIG_POINT(c.rank))
     }
   },
   {
@@ -726,15 +779,10 @@ export const smallFans: FanItem[] = [
     rate: 5,
     type: "small",
     check(game, player) {
-      const duiRank = getDuiZiRank(player.hand)
-      if (duiRank === null) return false
-      const [g1, g2] = player.groups
-      if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const duiReal = getDuiRealCards(player.hand)
-      const all = [...j1, ...j2, ...(duiReal ?? [])]
-      return all.every(c => IS_SMALL_POINT(getBaseRank(c)))
+      if (getDuiZiRank(player.hand) === null) return false
+      const reals = allJudgedRealCards(player.groups, player.hand)
+      if (!reals) return false
+      return reals.every(c => IS_SMALL_POINT(c.rank))
     }
   },
   {
@@ -742,15 +790,10 @@ export const smallFans: FanItem[] = [
     rate: 5,
     type: "small",
     check(game, player) {
-      const duiRank = getDuiZiRank(player.hand)
-      if (duiRank === null) return false
-      const [g1, g2] = player.groups
-      if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const duiReal = getDuiRealCards(player.hand)
-      const all = [...j1, ...j2, ...(duiReal ?? [])]
-      return all.every(c => IS_ODD(getBaseRank(c)))
+      if (getDuiZiRank(player.hand) === null) return false
+      const reals = allJudgedRealCards(player.groups, player.hand)
+      if (!reals) return false
+      return reals.every(c => IS_ODD(c.rank))
     }
   },
   {
@@ -758,15 +801,10 @@ export const smallFans: FanItem[] = [
     rate: 5,
     type: "small",
     check(game, player) {
-      const duiRank = getDuiZiRank(player.hand)
-      if (duiRank === null) return false
-      const [g1, g2] = player.groups
-      if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const duiReal = getDuiRealCards(player.hand)
-      const all = [...j1, ...j2, ...(duiReal ?? [])]
-      return all.every(c => IS_EVEN(getBaseRank(c)))
+      if (getDuiZiRank(player.hand) === null) return false
+      const reals = allJudgedRealCards(player.groups, player.hand)
+      if (!reals) return false
+      return reals.every(c => IS_EVEN(c.rank))
     }
   },
   {
@@ -774,16 +812,12 @@ export const smallFans: FanItem[] = [
     rate: 4,
     type: "small",
     check(game, player) {
-      const duiRank = getDuiZiRank(player.hand)
-      if (duiRank === null) return false
-      const [g1, g2] = player.groups
-      if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const duiReal = getDuiRealCards(player.hand)
-      const all = [...j1, ...j2, ...(duiReal ?? [])]
-      const suit0 = all[0].suit
-      return all.every(c => c.suit === suit0)
+      if (getDuiZiRank(player.hand) === null) return false
+      const reals = allJudgedRealCards(player.groups, player.hand)
+      if (!reals) return false
+      if (reals.length === 0) return true
+      const s0 = reals[0].suit
+      return reals.every(c => c.suit === s0)
     }
   },
   {
@@ -791,17 +825,13 @@ export const smallFans: FanItem[] = [
     rate: 2,
     type: "small",
     check(game, player) {
-      const duiRank = getDuiZiRank(player.hand)
-      if (duiRank === null) return false
-      const [g1, g2] = player.groups
-      if (!g1 || !g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const duiReal = getDuiRealCards(player.hand)
-      const all = [...j1, ...j2, ...(duiReal ?? [])]
-      const isBlack = (s:number)=> s===0 || s===3
-      const firstBlack = isBlack(all[0].suit!)
-      return all.every(c => isBlack(c.suit!) === firstBlack)
+      if (getDuiZiRank(player.hand) === null) return false
+      const reals = allJudgedRealCards(player.groups, player.hand)
+      if (!reals) return false
+      if (reals.length === 0) return true
+      const isBlack = (s: number | undefined) => s === 0 || s === 3
+      const b0 = isBlack(reals[0].suit)
+      return reals.every(c => isBlack(c.suit) === b0)
     }
   },
   {
@@ -809,13 +839,13 @@ export const smallFans: FanItem[] = [
     rate: 6,
     type: "small",
     check(game, player) {
-      const [g1,g2] = player.groups
-      if(!g1||!g2) return false
-      if(g1.cards.length <4 || g2.cards.length <4) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const s0 = j1[0].suit
-      return j1.every(c=>c.suit === s0) && j2.every(c=>c.suit === s0)
+      const [g1, g2] = player.groups
+      if (!g1 || !g2) return false
+      if (g1.cards.length < 4 || g2.cards.length < 4) return false
+      const reals = [...getJudgeRawCards(g1), ...getJudgeRawCards(g2)].filter(c => c.func !== 'lai')
+      if (reals.length === 0) return true
+      const s0 = reals[0].suit
+      return reals.every(c => c.suit === s0)
     }
   },
   {
@@ -823,14 +853,14 @@ export const smallFans: FanItem[] = [
     rate: 2,
     type: "small",
     check(game, player) {
-      const [g1,g2] = player.groups
-      if(!g1||!g2) return false
-      if(g1.cards.length <4 || g2.cards.length <4) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const isBlack = (s:number)=> s===0 || s===3
-      const b0 = isBlack(j1[0].suit!)
-      return j1.every(c=>isBlack(c.suit!)===b0) && j2.every(c=>isBlack(c.suit!)===b0)
+      const [g1, g2] = player.groups
+      if (!g1 || !g2) return false
+      if (g1.cards.length < 4 || g2.cards.length < 4) return false
+      const reals = [...getJudgeRawCards(g1), ...getJudgeRawCards(g2)].filter(c => c.func !== 'lai')
+      if (reals.length === 0) return true
+      const isBlack = (s: number | undefined) => s === 0 || s === 3
+      const b0 = isBlack(reals[0].suit)
+      return reals.every(c => isBlack(c.suit) === b0)
     }
   },
   {
@@ -838,8 +868,8 @@ export const smallFans: FanItem[] = [
     rate: 3,
     type: "small",
     check(game, player) {
-      const [g1,g2] = player.groups
-      if(!g1||!g2) return false
+      const [g1, g2] = player.groups
+      if (!g1 || !g2) return false
       return g1.isAnGang && g2.isAnGang
     }
   },
@@ -848,17 +878,19 @@ export const smallFans: FanItem[] = [
     rate: 5,
     type: "small",
     check(game, player) {
-      const [g1,g2] = player.groups
-      if(!g1||!g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const s1 = new Set(j1.map(c=>getBaseRank(c)))
-      const s2 = new Set(j2.map(c=>getBaseRank(c)))
-      let cnt =0
-      for(const r of s1){
-        if(s2.has(r)) cnt++
+      const [g1, g2] = player.groups
+      if (!g1 || !g2) return false
+      if (g1.type !== 'shunzi' || g2.type !== 'shunzi') return false
+      const w1 = shunziWindows(getJudgeRawCards(g1))
+      const w2 = shunziWindows(getJudgeRawCards(g2))
+      if (w1.length === 0 || w2.length === 0) return false
+      let maxInter = 0
+      for (const a of w1) for (const b of w2) {
+        let inter = 0
+        for (const r of a) if (b.includes(r)) inter++
+        if (inter > maxInter) maxInter = inter
       }
-      return cnt >=3
+      return maxInter >= 3
     }
   },
   {
@@ -866,17 +898,19 @@ export const smallFans: FanItem[] = [
     rate: 4,
     type: "small",
     check(game, player) {
-      const [g1,g2] = player.groups
-      if(!g1||!g2) return false
-      const j1 = getJudgeCards(g1 as Group)
-      const j2 = getJudgeCards(g2 as Group)
-      const s1 = new Set(j1.map(c=>getBaseRank(c)))
-      const s2 = new Set(j2.map(c=>getBaseRank(c)))
-      let cnt =0
-      for(const r of s1){
-        if(s2.has(r)) cnt++
+      const [g1, g2] = player.groups
+      if (!g1 || !g2) return false
+      if (g1.type !== 'shunzi' || g2.type !== 'shunzi') return false
+      const w1 = shunziWindows(getJudgeRawCards(g1))
+      const w2 = shunziWindows(getJudgeRawCards(g2))
+      if (w1.length === 0 || w2.length === 0) return false
+      let minInter = Infinity
+      for (const a of w1) for (const b of w2) {
+        let inter = 0
+        for (const r of a) if (b.includes(r)) inter++
+        if (inter < minInter) minInter = inter
       }
-      return cnt <=1
+      return minInter <= 1
     }
   },
   {
@@ -884,39 +918,36 @@ export const smallFans: FanItem[] = [
     rate: 3,
     type: "small",
     check(game, player) {
-      const [g1,g2] = player.groups
-      if(!g1||!g2) return false
-    return isShunziCards(g1.cards) && isShunziCards(g2.cards);
+      const [g1, g2] = player.groups
+      if (!g1 || !g2) return false
+      if (g1.type !== 'shunzi' || g2.type !== 'shunzi') return false
+      return isShunziCards(g1.cards) && isShunziCards(g2.cards)
     }
   },
   {
-  name: "双连刻",
-  rate: 2,
-  type: "small",
-  check(game, player) {
-    const [g1, g2] = player.groups;
-    if (!g1 || !g2) return false;
-    // 两个牌组都必须为刻子（整个牌组）
-    if (!isKeziCards(g1.cards) || !isKeziCards(g2.cards)) return false;
-    // 获取真实点数（癞子不算）
-    const getRealRank = (cards: Card[]): number | null => {
-      const real = cards.filter(c => c.func !== 'lai');
-      return real.length > 0 ? real[0].rank : null;
-    };
-    const r1 = getRealRank(g1.cards);
-    const r2 = getRealRank(g2.cards);
-    if (r1 === null || r2 === null) return false;
-    return Math.abs(r1 - r2) === 1;
-  }
-},
+    name: "双连刻",
+    rate: 2,
+    type: "small",
+    check(game, player) {
+      const [g1, g2] = player.groups
+      if (!g1 || !g2) return false
+      const k1 = fullKeziRank(g1), k2 = fullKeziRank(g2)
+      if (!k1.ok || !k2.ok) return false
+      if (k1.rank === null || k2.rank === null) return true
+      return Math.abs(k1.rank - k2.rank) === 1
+    }
+  },
   {
     name: "双刻子",
     rate: 3,
     type: "small",
     check(game, player) {
-      const [g1,g2] = player.groups
-      if(!g1||!g2) return false
-      return isShunziCards(g1.cards) && isShunziCards(g2.cards);
+      const [g1, g2] = player.groups
+      if (!g1 || !g2) return false
+      // 视频口径（无改色终局、有改色第34手番型列表）：4张刻子牌组（杠/四炸）+ 3张刻子牌组同样计「双刻子」。
+      // 例如 癞JJJ 刻子组 + KKK 刻子组 + JJ 对子 同时命中 四炸与双刻子。
+      // 同花刻当同花组解释时（同花方案）不按刻子组计（有改色第56手：同花方案无 双刻子/双连刻，刻子方案才有）。
+      return isKeziRole(g1) && isKeziRole(g2)
     }
   },
   {
@@ -924,8 +955,8 @@ export const smallFans: FanItem[] = [
     rate: 2,
     type: "small",
     check(game, player) {
-      const [g1,g2] = player.groups
-      if(!g1||!g2) return false
+      const [g1, g2] = player.groups
+      if (!g1 || !g2) return false
       return g1.isSelfMake && g2.isSelfMake
     }
   },
@@ -954,136 +985,150 @@ export const smallFans: FanItem[] = [
     }
   },
   {
-    name:"最小叠花",
-    rate:1,
-    type:"small",
-    check(game,player){
-      const fl = player.flowerLevel ?? [0,0,0,0]
-      const minLv = Math.min(fl[0],fl[1],fl[2],fl[3])
+    name: "最小叠花",
+    rate: 1,
+    type: "small",
+    check(game, player) {
+      const fl = player.flowerLevel ?? [0, 0, 0, 0] as any
+      const minLv = Math.min(fl[0], fl[1], fl[2], fl[3])
       return minLv > 0
     },
-    getDynamicRate(game,player){
-      const fl = player.flowerLevel ?? [0,0,0,0]
-      const minLv = Math.min(fl[0],fl[1],fl[2],fl[3])
+    getDynamicRate(game, player) {
+      const fl = player.flowerLevel ?? [0, 0, 0, 0] as any
+      const minLv = Math.min(fl[0], fl[1], fl[2], fl[3])
       return minLv <= 0 ? 1 : (2 ** minLv)
     }
   },
   {
-    name:"最大叠花",
-    rate:1,
-    type:"small",
-    check(game,player){
-      const fl = player.flowerLevel ?? [0,0,0,0]
-      return fl[0]>=6 || fl[1]>=6 || fl[2]>=6 || fl[3]>=6
+    name: "最大叠花",
+    rate: 1,
+    type: "small",
+    check(game, player) {
+      const fl = player.flowerLevel ?? [0, 0, 0, 0] as any
+      return fl[0] >= 6 || fl[1] >= 6 || fl[2] >= 6 || fl[3] >= 6
     },
-    getDynamicRate(game,player){
-      const fl = player.flowerLevel ?? [0,0,0,0]
+    getDynamicRate(game, player) {
+      const fl = player.flowerLevel ?? [0, 0, 0, 0] as any
       let mul = 1
-      if(fl[0]>=6) mul *=2
-      if(fl[1]>=6) mul *=2
-      if(fl[2]>=6) mul *=2
-      if(fl[3]>=6) mul *=2
+      if (fl[0] >= 6) mul *= 2
+      if (fl[1] >= 6) mul *= 2
+      if (fl[2] >= 6) mul *= 2
+      if (fl[3] >= 6) mul *= 2
       return mul
     }
   }
 ]
 
 export function calcSingleGroupFans(group: Group): { fans: FanItem[], product: number } {
-  const fans: FanItem[] = [];
-  let product = 1;
-  const len = group.cards.length;
-  const jc = getJudgeCards(group);          // 用于同花龙/同色龙（起杠4张）
-  const fullCards = group.cards;            // 整个牌组（用于刻子/顺子判定）
+  const fans: FanItem[] = []
+  let product = 1
+  const len = group.cards.length
+  const fullCards = group.cards
+  const rawJudge = getJudgeRawCards(group)
 
   // ----- 刻子长度番型（四炸~八炸）：看整个牌组 -----
   if (isKeziCards(fullCards)) {
-    if (len >= 8) { fans.push({ name: "八炸", rate: 64, type: "small", check: () => true }); product *= 64; }
-    else if (len >= 7) { fans.push({ name: "七炸", rate: 32, type: "small", check: () => true }); product *= 32; }
-    else if (len >= 6) { fans.push({ name: "六炸", rate: 16, type: "small", check: () => true }); product *= 16; }
-    else if (len >= 5) { fans.push({ name: "五炸", rate: 8, type: "small", check: () => true }); product *= 8; }
-    else if (len >= 4) { fans.push({ name: "四炸", rate: 4, type: "small", check: () => true }); product *= 4; }
+    if (len >= 8) { fans.push({ name: "八炸", rate: 64, type: "small", check: () => true }); product *= 64 }
+    else if (len >= 7) { fans.push({ name: "七炸", rate: 32, type: "small", check: () => true }); product *= 32 }
+    else if (len >= 6) { fans.push({ name: "六炸", rate: 16, type: "small", check: () => true }); product *= 16 }
+    else if (len >= 5) { fans.push({ name: "五炸", rate: 8, type: "small", check: () => true }); product *= 8 }
+    else if (len >= 4) { fans.push({ name: "四炸", rate: 4, type: "small", check: () => true }); product *= 4 }
   }
 
-  // ----- 同花龙 / 同色龙（仅当牌组长度>=4且为同花）：只看起杠4张 -----
-  if (len >= 4 && isTonghuaCards(jc)) {
-    fans.push({ name: "同花龙", rate: 2, type: "small", check: () => true });
-    product *= 2;
-    const isBlack = (s: number) => s === 0 || s === 3;
-    const b0 = isBlack(jc[0].suit!);
-    if (jc.every(c => isBlack(c.suit!) === b0)) {
-      fans.push({ name: "同色龙", rate: 2, type: "small", check: () => true });
-      product *= 2;
+  // ----- 同花龙 / 同色龙（仅当牌组长度>=4且为杠牌组，只判定起杠4张；癞子万能）-----
+  if (len >= 4 && !hasNonCombinable(rawJudge)) {
+    const realSuits = rawJudge.filter(c => c.func !== 'lai').map(c => c.suit!)
+    const sameSuit = realSuits.length === 0 || realSuits.every(s => s === realSuits[0])
+    if (sameSuit) {
+      fans.push({ name: "同花龙", rate: 2, type: "small", check: () => true })
+      product *= 2
+    }
+    // 视频口径（有改色第34手番型列表）：同色龙只看全黑/全红，不要求同花色，可与同花龙独立命中
+    const isBlack = (s: number) => s === 0 || s === 3
+    const sameColor = realSuits.length === 0 || realSuits.every(s => isBlack(s) === isBlack(realSuits[0]))
+    if (sameColor) {
+      fans.push({ name: "同色龙", rate: 2, type: "small", check: () => true })
+      product *= 2
     }
   }
 
-  // ----- 顺子番型（探天穹、临地渊）：看整个牌组 -----
-  if (isShunziCards(fullCards)) {
-    // 探天穹：顺子最大是A（从整个牌组获取点数）
-    const fullRanks = fullCards.map(c => getBaseRank(c)).sort((a, b) => a - b);
-    const realRanks = fullRanks.filter(r => r !== LAI_DUI_RANK);
-    if (realRanks.length > 0) {
-      const maxReal = realRanks[realRanks.length - 1];
-      if (maxReal === 14) {
-        fans.push({ name: "探天穹", rate: 2, type: "small", check: () => true });
-        product *= 2;
-      }
+  // ----- 顺子番型（探天穹、临地渊）：仅顺子牌组判定（刻子/同花刻含癞子时可能也能解释成顺子，不能误算）-----
+  if (group.type === 'shunzi' && isShunziCards(fullCards)) {
+    const windows = shunziWindows(fullCards)
+    if (windows.some(w => w[w.length - 1] === 14)) {
+      fans.push({ name: "探天穹", rate: 2, type: "small", check: () => true })
+      product *= 2
     }
-    // 临地渊：顺子最小是5
-    if (realRanks.length > 0) {
-      const minReal = realRanks[0];
-      if (minReal === 5) {
-        fans.push({ name: "临地渊", rate: 2, type: "small", check: () => true });
-        product *= 2;
-      }
+    if (windows.some(w => w[0] === 5)) {
+      fans.push({ name: "临地渊", rate: 2, type: "small", check: () => true })
+      product *= 2
     }
   }
 
   // ----- 单暗龙（只看是否暗杠）-----
   if (group.isAnGang) {
-    fans.push({ name: "单暗龙", rate: 2, type: "small", check: () => true });
-    product *= 2;
+    fans.push({ name: "单暗龙", rate: 2, type: "small", check: () => true })
+    product *= 2
   }
 
   // ----- 牌组长度番型（三元~十全之极）-----
   const lenNameMap: Record<number, string> = {
     3: "三元", 4: "四海", 5: "五行", 6: "六合", 7: "七星", 8: "八音", 9: "九重天", 10: "十全之极"
-  };
-  if (len >= 3 && len <= 10) {
-    const name = lenNameMap[len];
-    fans.push({
-      name,
-      rate: len,
-      type: "small",
-      check: () => true,
-      checkWithoutDui: undefined
-    });
+  }
+  // 同花刻或同花顺：长度倍率计算两次（基于整个牌组），明细中的长度番也按双计倍率展示
+  // 视频口径：牌组长度番（三元/四海…）只对局中已成型牌组生效；胡牌时从手牌临时拆出的牌组不计。
+  if (!group.isHandGroup) {
+    const isTongHuaKe = isKeziCards(fullCards) && isTonghuaCards(fullCards)
+    const isTongHuaShun = isShunziCards(fullCards) && isTonghuaCards(fullCards)
+    const doubleLen = isTongHuaKe || isTongHuaShun
+    if (len >= 3 && len <= 10) {
+      const name = lenNameMap[len]
+      // 视频第47手番型列表：同花刻的牌组长度番按两条展示（如两条「四海 4倍」），倍率合为 4×4
+      fans.push({
+        name,
+        rate: len,
+        type: "small",
+        check: () => true,
+        checkWithoutDui: undefined
+      })
+      if (doubleLen) {
+        fans.push({
+          name,
+          rate: len,
+          type: "small",
+          check: () => true,
+          checkWithoutDui: undefined
+        })
+      }
+    }
+    product *= doubleLen ? len * len : len
   }
 
-  // ----- 同花刻或同花顺：长度倍率计算两次（基于整个牌组）-----
-  const baseLenMul = len;
-  let lenMul = baseLenMul;
-  const isTongHuaKe = isKeziCards(fullCards) && isTonghuaCards(fullCards);
-  const isTongHuaShun = isShunziCards(fullCards) && isTonghuaCards(fullCards);
-  if (isTongHuaKe || isTongHuaShun) {
-    lenMul *= baseLenMul;
-  }
-  product *= lenMul;
-
-  return { fans, product };
+  return { fans, product }
 }
 
 type CalcHuRateResult = {
   totalMulti: number
   hitBig: FanItem[]
+  /** 本方案实际命中的全部大番（未按「只计一个大番」截断，按优先级排序） */
+  hitBigAll: FanItem[]
   hitSmall: FanItem[]
   groupHitSingles: Array<{ groupId: number; fans: FanItem[]; product: number }>
   isPingHu: boolean
 }
 
+/** 大番优先级：特殊组合(神威/龙腾) > 花色龙番 > 刻子点数番(单数>双数>小点>大点) > 顺子番 */
+const BIG_PRIORITY = [
+  "神威大天龙", "龙腾天地",
+  "黑龙降世", "绯龙舞云", "赤龙生焰", "青龙御风",
+  "潜龙独步", "游龙成双", "伏龙渺渺", "巨龙无极",
+  "神龙摆尾", "双龙戏珠",
+]
+
 /**
- * 计算番型倍率；大番求和，小番相乘，组内番相乘；叠花在外部处理
+ * 单一牌组角色方案下的倍率计算；大番求和，小番相乘，组内番相乘；叠花在外部处理
  */
-export function calcHuRate(game: GameContext, player: IPlayer): CalcHuRateResult {
+function calcHuRateSingle(game: GameContext, player: IPlayer): CalcHuRateResult {
   const hitBig: FanItem[] = []
   const hitSmall: FanItem[] = []
   const groupHitSingles: CalcHuRateResult["groupHitSingles"] = []
@@ -1091,13 +1136,19 @@ export function calcHuRate(game: GameContext, player: IPlayer): CalcHuRateResult
   for (const f of bigFans) {
     if (f.check(game, player)) hitBig.push(f)
   }
+  // 视频口径：同一手牌只计一个大番（无改色终局 潜龙独步40 与 巨龙无极32 同时满足只取潜龙；
+  // 有改色第47手 绯龙舞云28 与 伏龙渺渺32 同时满足只取绯龙；分屏双龙动画为两名玩家各自胡牌）。
+  // 优先级：特殊组合(神威/龙腾) > 花色龙番 > 刻子点数番(单数>双数>小点>大点) > 顺子番。
+  hitBig.sort((a, b) => BIG_PRIORITY.indexOf(a.name) - BIG_PRIORITY.indexOf(b.name))
+  const hitBigAll = [...hitBig]
+  if (hitBig.length > 1) hitBig.splice(1)
   for (const f of smallFans) {
     if (f.check(game, player)) hitSmall.push(f)
   }
 
   let bigSum = hitBig.reduce((s, f) => s + f.rate, 0)
 
-  // ✅修复：支持getDynamicRate动态倍率
+  // 小番支持 getDynamicRate 动态倍率
   let smallMul = 1
   for (const f of hitSmall) {
     if(f.getDynamicRate){
@@ -1120,9 +1171,70 @@ export function calcHuRate(game: GameContext, player: IPlayer): CalcHuRateResult
   return {
     totalMulti,
     hitBig,
+    hitBigAll,
     hitSmall,
     groupHitSingles,
     isPingHu
+  }
+}
+
+/** 牌组在所有可成立的解释中可扮演的角色（同花刻=刻子/同花；同花顺=顺子/同花） */
+function getGroupRoles(g: { cards: Card[]; type: string }): Array<"kezi" | "shunzi" | "tonghua"> {
+  const cards = g.cards
+  const roles: Array<"kezi" | "shunzi" | "tonghua"> = []
+  if (isKeziCards(cards)) roles.push("kezi")
+  if (isShunziCards(cards)) roles.push("shunzi")
+  if (isTonghuaCards(cards)) roles.push("tonghua")
+  if (roles.length === 0) return [g.type as "kezi" | "shunzi" | "tonghua"]
+  return roles
+}
+
+/**
+ * 计算番型倍率。
+ * 视频口径（有改色第47/56手）：同花刻（如 9999♦）既可按同花牌组也可按刻子牌组解释，
+ * 分别枚举方案计算；总倍率取最高方案，番型明细列出所有命中大番的方案（多个方案同时命中时按方案累加展示）。
+ */
+export function calcHuRate(game: GameContext, player: IPlayer): CalcHuRateResult {
+  const groups = player.groups
+  const roleLists = groups.map(g => getGroupRoles(g))
+  const combos: Array<Array<"kezi" | "shunzi" | "tonghua">> = []
+  const build = (idx: number, acc: Array<"kezi" | "shunzi" | "tonghua">) => {
+    if (idx === groups.length) { combos.push([...acc]); return }
+    for (const r of roleLists[idx]) {
+      acc.push(r)
+      build(idx + 1, acc)
+      acc.pop()
+    }
+  }
+  build(0, [])
+  const plans: CalcHuRateResult[] = []
+  for (const combo of combos) {
+    const cloned: IPlayer = {
+      ...player,
+      groups: groups.map((g, i) => ({ ...g, type: combo[i], forceRole: combo[i] }))
+    }
+    plans.push(calcHuRateSingle(game, cloned))
+  }
+  if (plans.length === 1) return plans[0]
+  let best = plans[0]
+  for (const p of plans) if (p.totalMulti > best.totalMulti) best = p
+  const bigPlans = plans.filter(p => p.hitBig && p.hitBig.length > 0)
+  const showPlans = bigPlans.length > 0 ? bigPlans : [best]
+  // 同时命中的全部大番：跨解释方案取并集（去重），按大番优先级排序
+  const allBigMap = new Map<string, FanItem>()
+  for (const p of showPlans) {
+    for (const f of (p.hitBigAll || [])) {
+      if (f && f.name && !allBigMap.has(f.name)) allBigMap.set(f.name, f)
+    }
+  }
+  const hitBigAll = [...allBigMap.values()].sort((a, b) => BIG_PRIORITY.indexOf(a.name) - BIG_PRIORITY.indexOf(b.name))
+  return {
+    totalMulti: best.totalMulti,
+    hitBig: showPlans.flatMap(p => p.hitBig || []),
+    hitBigAll,
+    hitSmall: showPlans.flatMap(p => p.hitSmall || []),
+    groupHitSingles: showPlans.flatMap(p => p.groupHitSingles || []),
+    isPingHu: best.isPingHu
   }
 }
 
@@ -1145,6 +1257,7 @@ export function detectHu(
       canHu: false,
       maxMulti: null,
       hitBig: [],
+      hitBigAll: [],
       hitSmall: [],
       groupHitSingles: [],
       futureAvailableBigFans: []
@@ -1152,55 +1265,104 @@ export function detectHu(
   }
 
   const groundGroupCount = player.groups.length
-  if (groundGroupCount === 0) {
-    return {
-      canHu: false,
-      maxMulti: null,
-      hitBig: null,
-      hitSmall: null,
-      groupHitSingles: null,
-      futureAvailableBigFans: null
-    }
-  }
 
   let bestMulti: number | null = null
   let bestHitBig: FanItem[] = []
+  let bestHitBigAll: FanItem[] = []
   let bestHitSmall: FanItem[] = []
-  let bestGroupSingles: Array<{ groupId: number; fans: FanItem[]; product: number }> = [] // ✅修复类型推导
+  let bestGroupSingles: Array<{ groupId: number; fans: FanItem[]; product: number }> = []
 
-  if (groundGroupCount === 1) {
-    // 1 group：手牌固定5张，枚举全部对子拆法，剩余3张校验牌组
+  /** 根据三张牌判定牌组类型（推演用临时牌组） */
+  const detectThreeType = (cards: Card[]): "kezi" | "shunzi" | "tonghua" =>
+    canBeKeZi3(cards) ? "kezi" : canBeShunZi3(cards) ? "shunzi" : "tonghua"
+
+  /** 记录最优胡牌方案 */
+  const trackBest = (huCalc: CalcHuRateResult) => {
+    const curMulti = huCalc.totalMulti
+    if (bestMulti === null || curMulti > bestMulti) {
+      bestMulti = curMulti
+      bestHitBig = huCalc.hitBig
+      bestHitBigAll = huCalc.hitBigAll || []
+      bestHitSmall = huCalc.hitSmall
+      bestGroupSingles = huCalc.groupHitSingles
+    }
+  }
+
+  if (groundGroupCount === 0) {
+    // 0 group（门前清）：8张手牌 = 两个3张牌组 + 一对，枚举全部拆法
+    const duiList = enumerateDuiCandidates(player.hand)
+    const seenCombo = new Set<string>()
+    for (const cand of duiList) {
+      const rest = cand.restHand
+      if (rest.length !== 6) continue
+      // 将剩余6张拆成两个3张组（C(6,3)枚举，两组互换视为同一拆法）
+      for (let i = 0; i < rest.length; i++) {
+        for (let j = i + 1; j < rest.length; j++) {
+          for (let k = j + 1; k < rest.length; k++) {
+            const g1Cards = [rest[i], rest[j], rest[k]]
+            if (!isValidThreeGroup(g1Cards)) continue
+            const g2Cards = rest.filter((_, idx) => idx !== i && idx !== j && idx !== k)
+            if (!isValidThreeGroup(g2Cards)) continue
+
+            const key1 = g1Cards.map(x => `${x.rank}_${x.suit ?? "x"}_${x.func ?? "null"}`).join(",")
+            const key2 = g2Cards.map(x => `${x.rank}_${x.suit ?? "x"}_${x.func ?? "null"}`).join(",")
+            const comboKey = [key1, key2].sort().join("#")
+            if (seenCombo.has(comboKey)) continue
+            seenCombo.add(comboKey)
+
+            const mkTemp = (cards: Card[], gid: number): Group => ({
+              groupId: gid,
+              type: detectThreeType(cards),
+              cards,
+              isAnGang: false,
+              isSelfMake: true,
+              isHandGroup: true
+            })
+            // 推演用临时玩家：手牌只保留对子，两个牌组进入groups
+            const tempPlayer: IPlayer = {
+              groups: [mkTemp(g1Cards, -1), mkTemp(g2Cards, -2)],
+              hand: [...cand.pairCards],
+              flowerLevel: player.flowerLevel
+            }
+            trackBest(calcHuRate(game, tempPlayer))
+          }
+        }
+      }
+    }
+  } else if (groundGroupCount === 1) {
+    // 1 group：5张手牌 = 1个3张牌组 + 一对，枚举全部对子拆法，剩余3张校验牌组
     const duiList = enumerateDuiCandidates(player.hand)
     for (const cand of duiList) {
       const rest = cand.restHand
       if (rest.length !== 3) continue
       if (!isValidThreeGroup(rest)) continue
 
-      // ✅修复：复制tempPlayer带上flowerLevel，不要丢失
+      const tempGroup: Group = {
+        groupId: -1,
+        type: detectThreeType(rest),
+        cards: rest,
+        isAnGang: false,
+        isSelfMake: true,
+        isHandGroup: true
+      }
+      // 推演用临时玩家：手牌只保留对子，手牌成组 + 外部牌组 进入groups
       const tempPlayer: IPlayer = {
-        groups: [...player.groups],
-        hand: [...rest],
+        groups: [...player.groups, tempGroup],
+        hand: [...cand.pairCards],
         flowerLevel: player.flowerLevel
       }
-      const huCalc = calcHuRate(game, tempPlayer)
-      const curMulti = huCalc.totalMulti
-      if (bestMulti === null || curMulti > bestMulti) {
-        bestMulti = curMulti
-        bestHitBig = huCalc.hitBig
-        bestHitSmall = huCalc.hitSmall
-        bestGroupSingles = huCalc.groupHitSingles
-      }
+      trackBest(calcHuRate(game, tempPlayer))
     }
   } else if (groundGroupCount === 2) {
     // 2 group：手牌固定2张，仅判断是否对子
     const hand = player.hand
     if (hand.length === 2) {
       const [c1, c2] = hand
-      const isDui = (c1.func === "lai" || c2.func === "lai") || (c1.rank === c2.rank)
-      if (isDui) {
+      if (isDuiPair(c1, c2)) {
         const huCalc = calcHuRate(game, player)
         bestMulti = huCalc.totalMulti
         bestHitBig = huCalc.hitBig
+        bestHitBigAll = huCalc.hitBigAll || []
         bestHitSmall = huCalc.hitSmall
         bestGroupSingles = huCalc.groupHitSingles
       }
@@ -1213,6 +1375,7 @@ export function detectHu(
         canHu: true,
         maxMulti: bestMulti,
         hitBig: bestHitBig,
+        hitBigAll: bestHitBigAll,
         hitSmall: bestHitSmall,
         groupHitSingles: bestGroupSingles,
         futureAvailableBigFans: null
@@ -1227,18 +1390,18 @@ export function detectHu(
       futureAvailableBigFans.push(f)
     }
   }
-
   return {
     canHu: false,
     maxMulti: null,
     hitBig: null,
+    hitBigAll: [],
     hitSmall: null,
     groupHitSingles: null,
     futureAvailableBigFans
   }
 }
 
-// ===================== 追加到 fanlist.ts 文件最末尾 =====================
+// ===================== 番表输出与大番推演 =====================
 export interface DeduceFanItem {
     name: string
     rate: number
@@ -1276,6 +1439,8 @@ export type SimGroup = {
 
 export interface UltimateFanHint extends AdvancedDeduceFanItem {
     simGroupsDesc: string[]
+    /** 模拟牌组的实际牌面（含花色/癞子，供「牌型推荐」图片渲染；与 simGroupsDesc 一一对应） */
+    simGroupsCards?: Card[][]
     simGroupReady: boolean
     requireLai: boolean
     needDrawRanks: number[]
@@ -1397,6 +1562,7 @@ export function deduceUltimateBigFan(player: IPlayer): UltimateFanHint[] {
                 needDrawRanks,
                 requireDuiRank: meta.requireDuiRank ?? null,
                 simGroupsDesc: existDesc,
+                simGroupsCards: existGroups.map(g=>getJudgeCards(g as Group)),
                 simGroupReady: true
             })
         }
@@ -1462,6 +1628,7 @@ export function deduceUltimateBigFan(player: IPlayer): UltimateFanHint[] {
                     needDrawRanks,
                     requireDuiRank: meta.requireDuiRank ?? null,
                     simGroupsDesc: descArr,
+                    simGroupsCards: [...existGroups.map(g=>getJudgeCards(g as Group)), gCards],
                     simGroupReady: true
                 })
             }
@@ -1522,6 +1689,7 @@ export function deduceUltimateBigFan(player: IPlayer): UltimateFanHint[] {
                         needDrawRanks,
                         requireDuiRank: meta.requireDuiRank ?? null,
                         simGroupsDesc: [stringifyCardGroup(g1Cards)],
+                        simGroupsCards: [g1Cards],
                         simGroupReady: true
                     })
                 }
@@ -1583,6 +1751,7 @@ export function deduceUltimateBigFan(player: IPlayer): UltimateFanHint[] {
                         needDrawRanks,
                         requireDuiRank: meta.requireDuiRank ?? null,
                         simGroupsDesc: [stringifyCardGroup(g1Cards), stringifyCardGroup(g2Cards)],
+                        simGroupsCards: [g1Cards, g2Cards],
                         simGroupReady: true
                     })
                 }

@@ -1,6 +1,11 @@
+/**
+ * core.ts —— 双龙牌备用核心 API 层
+ * 提供一套基于 CoreOpResult 判别联合的操作接口（coreDraw/coreDiscard/coreChi 等），
+ * 与 shuanglong.ts 中的 playerDo* 系列功能重叠；当前 index.ts 未引用此文件，作为备用实现保留。
+ */
 import type {
   ShuangLongGame, ShuangLongPlayer,
-  OperateType, PlayCardContext,
+  PlayCardContext,
   ChiOperateParam, PengOperateParam, GangOperateParam, AddGangParam,
   LaiOperateMode, ChangeColorTargetType
 } from "./shuanglong";
@@ -214,7 +219,12 @@ export function coreDiscard(game: ShuangLongGame, playerIdx: number, cardUid: nu
 /**
  * 吃牌
  */
-export function coreChi(sourcePlayerIdx: number,game: ShuangLongGame, operatorIdx: number, param: ChiOperateParam): CoreOpResult {
+export function coreChi(
+  game: ShuangLongGame,
+  operatorIdx: number,
+  param: ChiOperateParam,
+  sourcePlayerIdx: number
+): CoreOpResult {
   const opPlayer = game.players[operatorIdx];
   // 已有2组禁止吃
   if (operatorIdx !== (sourcePlayerIdx + 3) % PLAYER_COUNT) {

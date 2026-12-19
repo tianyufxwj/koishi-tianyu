@@ -1,7 +1,7 @@
 {
   "name": "koishi-plugin-xxsl-1",
-  "description": "欢乐斗地主双龙牌简化版（测试中）",
-  "version": "0.0.8",
+  "description": "双龙牌（欢乐斗地主双龙牌简化版）——四人/单人在线对战、番型计算、大番推演、牌局图片模式与大番特效卡",
+  "version": "0.2.0",
   "main": "lib/index.js",
   "typings": "lib/index.d.ts",
   "files": [
@@ -13,8 +13,23 @@
   "keywords": [
     "chatbot",
     "koishi",
-    "plugin"
+    "plugin",
+    "双龙牌",
+    "斗地主",
+    "棋牌",
+    "游戏"
   ],
+  "koishi": {
+    "description": {
+      "zh": "双龙牌（欢乐斗地主双龙牌简化版）：4 人在线/单人 AI 对战、番型计算、大番推演、牌局图片模式与大番场景特效卡",
+      "en": "Shuanglong card game (simplified Dou Dizhu Shuanglong): 4-player / solo vs AI, fan calculation, image table view and big-fan effect cards"
+    },
+    "service": {
+      "optional": [
+        "puppeteer"
+      ]
+    }
+  },
   "devDependencies": {},
   "peerDependencies": {
     "koishi": "^4.18.7"
