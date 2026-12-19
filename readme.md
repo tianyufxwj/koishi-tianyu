@@ -14,6 +14,8 @@ yarn add koishi-plugin-xxsl-1
 
 牌局图片模式（配置项 `imageView`）以及牌型推荐、番型明细、大番特效卡、终局结算图依赖 `puppeteer` 服务，请同时安装并启用 `koishi-plugin-puppeteer`；未启用或渲染失败时自动回退文字视图，其余功能不受影响。
 
+图片资源全部内嵌在包内：12 张大番场景插画以 data URI 存放在 `src/sceneart.ts` 并打包进 `lib/index.js`，牌桌、手牌与各类面板图均由 HTML+CSS 现画，无需额外下载资源目录。番名标题字体不随包分发，优先使用系统字体华文行楷（STXingkai）/ 楷体 / 微软雅黑；Linux 容器（如官方 Docker 镜像仅装 `font-noto-cjk`）会自动回退为 Noto 字体。
+
 ## 最近更新
 
 - **大番静态特效卡（全部 12 个大番 · 整幅场景插画 · 同时命中分屏）**：

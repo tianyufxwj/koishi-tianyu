@@ -21,7 +21,7 @@
   ],
   "koishi": {
     "description": {
-      "zh": "双龙牌（欢乐斗地主双龙牌简化版）：4 人在线/单人 AI 对战、番型计算、大番推演、牌局图片模式与大番场景特效卡",
+      "zh": "双龙牌（欢乐斗地主双龙牌简化版）",
       "en": "Shuanglong card game (simplified Dou Dizhu Shuanglong): 4-player / solo vs AI, fan calculation, image table view and big-fan effect cards"
     },
     "service": {
