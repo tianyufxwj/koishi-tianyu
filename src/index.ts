@@ -1965,10 +1965,10 @@ export function apply(ctx: Context, config: Config) {
       const playerIdx = getPlayerIdx(room, session.userId)
       if (playerIdx === -1) return '您不在房间中'
 
-      // 1. 响应打出时选择过
+      // 1. 响应打出时选择过（具体是谁过属于私密信息，不点名公开）
       if (room.pendingCandidateUids && room.pendingCandidateUids.includes(session.userId)) {
         room.pendingChoices.set(session.userId, { playerUid: session.userId, op: 'pass' })
-        await broadcastRoomMessage(room, ctx, `玩家 ${session.userId} 选择过`)
+        await broadcastRoomMessage(room, ctx, '有玩家选择过')
         if (allCandidatesResponded(room)) {
           await resolveAndExecute(room, ctx)
           return
@@ -1977,10 +1977,10 @@ export function apply(ctx: Context, config: Config) {
       }
 
       // 2. 自摸确认时选择过（放弃胡牌）：保留摸牌区牌，玩家可继续出牌/用功能牌
+      // 自摸胡机会属于玩家私密信息，放弃时不向群里公开点名
       if (room.pendingHuConfirmUid === session.userId) {
         clearPendingState(room)
         game.huPendingCard = null
-        await broadcastRoomMessage(room, ctx, `玩家 ${session.userId} 放弃胡牌，请继续操作`)
         const img = await renderTableViewImage(ctx, config, room, playerIdx, { showOps: true })
         if (img) {
           await safeSendPrivateMessage(session.userId, img, ctx, room.platform, room)
@@ -3028,9 +3028,8 @@ export function apply(ctx: Context, config: Config) {
           return
         }
 
-        const waitUids = room.pendingCandidateUids.filter(uid => !room.pendingChoices.has(uid))
-        const waitNames = waitUids.map(uid => isAiUid(uid) ? `AI(${uid})` : uid).join('、')
-        await broadcastRoomMessage(room, ctx, `等待玩家响应：${waitNames}（请查看私聊操作）`)
+        // 候选名单（谁能吃/碰/杠/胡）由手牌推得，属于私密信息，群里只做匿名提示
+        await broadcastRoomMessage(room, ctx, '等待玩家响应中（请相关玩家查看私聊操作）')
         for (const uid of room.pendingCandidateUids) {
           if (!room.pendingChoices.has(uid)) {
             const idx = getPlayerIdx(room, uid)
@@ -3070,13 +3069,26 @@ export function apply(ctx: Context, config: Config) {
 
       // ④ 普通消息（如出牌成功、操作成功等）
       if (result.msg) {
-        let msg = result.msg
-        if (msg.startsWith('打出 ') && game.lastDiscardedCard) {
-          const n = game.players.length
-          const srcIdx = (game.currentPlayerIndex - 1 + n) % n
-          if (room.players[srcIdx]) msg = `玩家 ${room.players[srcIdx]} ${msg}`
+        // 引擎里带「请出牌 / 请操作」的回执是发给行动者本人的私聊提示，群聊只保留匿名公开事件
+        const privateActionNotices: Record<string, string> = {
+          '吃牌成功，请出牌': '吃牌成功',
+          '碰牌成功，请出牌': '碰牌成功',
+          '明杠成功，摸牌区获得新牌，请打出一张': '明杠成功',
+          '暗杠成功，摸牌区获得新牌，请操作': '暗杠成功',
+          '补杠成功，摸牌区获得新牌，请操作': '补杠成功',
         }
-        await broadcastRoomMessage(room, ctx, msg)
+        const notice = privateActionNotices[result.msg]
+        if (notice) {
+          await broadcastRoomMessage(room, ctx, notice)
+        } else {
+          let msg = result.msg
+          if (msg.startsWith('打出 ') && game.lastDiscardedCard) {
+            const n = game.players.length
+            const srcIdx = (game.currentPlayerIndex - 1 + n) % n
+            if (room.players[srcIdx]) msg = `玩家 ${room.players[srcIdx]} ${msg}`
+          }
+          await broadcastRoomMessage(room, ctx, msg)
+        }
       }
 
       // ⑤ 操作后仍处于玩家回合：真人推送状态并等待操作；AI 自动续行
