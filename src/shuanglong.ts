@@ -688,23 +688,22 @@ export function resolvePlayCard(player: ShuangLongPlayer, playPool: boolean, han
 
 // ===================== 响应别人打出的牌：候选判定与开启响应窗口 =====================
 
-/** 手牌中可作为吃/碰/杠素材的牌（普通牌或癞子；改色/机会牌不可参与） */
+/** 手牌中可作为吃/碰素材的普通牌（癞子、改色、机会均不计入吃/碰） */
 function combinableHandCards(hand: GameCard[]): GameCard[] {
-  return hand.filter(c => c.func === null || c.func === 'lai')
+  return hand.filter(c => c.func === null)
 }
 
-/** 手牌中能否取出 2 张与打出的普通牌碰成刻子（癞子万能） */
+/** 手牌中能否取出 2 张普通牌与打出的普通牌碰成刻子（不含癞子） */
 export function canPengResponse(hand: GameCard[], outCard: GameCard): boolean {
   if (outCard.func !== null) return false
-  let same = 0, lai = 0
+  let same = 0
   for (const c of combinableHandCards(hand)) {
-    if (c.func === 'lai') lai++
-    else if (c.rank === outCard.rank) same++
+    if (c.rank === outCard.rank) same++
   }
-  return same + lai >= 2
+  return same >= 2
 }
 
-/** 手牌中能否取出 2 张与打出的普通牌吃成顺子（癞子万能） */
+/** 手牌中能否取出 2 张普通牌与打出的普通牌吃成顺子（不含癞子） */
 export function canChiResponse(hand: GameCard[], outCard: GameCard): boolean {
   if (outCard.func !== null) return false
   const cards = combinableHandCards(hand)
@@ -911,6 +910,9 @@ export function playerDoChi(
   if (!sourceCard || sourceCard.uid !== param.sourceCardUid) {
     return { done: false, msg: '源打出牌不存在或已失效' };
   }
+  if (sourceCard.func !== null) {
+    return { done: false, msg: '吃牌只能响应普通牌' };
+  }
 
   // 提取手牌（先校验，不修改原手牌）
   const handCopy = [...opPlayer.hand];
@@ -925,10 +927,10 @@ export function playerDoChi(
   if (handCards.length !== 2) {
     return { done: false, msg: '吃牌需要恰好2张手牌' };
   }
-  // 检查牌组是否构成顺子（癞子可作为万能牌参与）
+  // 检查牌组是否构成顺子（吃牌不计入癞子/改色/机会牌，仅普通牌）
   const tempGroupCards = [...handCards, sourceCard];
-  if (tempGroupCards.some(c => c.func === 'changeColor' || c.func === 'chance')) {
-    return { done: false, msg: '吃牌不能使用改色或机会牌' };
+  if (tempGroupCards.some(c => c.func !== null)) {
+    return { done: false, msg: '吃牌只能使用普通牌（不含癞子/改色/机会牌）' };
   }
   if (!isShunziCards(tempGroupCards)) {
     return { done: false, msg: '吃牌无法组成顺子' };
@@ -977,6 +979,9 @@ export function playerDoPeng(
   if (!sourceCard || sourceCard.uid !== param.sourceCardUid) {
     return { done: false, msg: '源打出牌不存在或已失效' };
   }
+  if (sourceCard.func !== null) {
+    return { done: false, msg: '碰牌只能响应普通牌' };
+  }
 
   const handCopy = [...opPlayer.hand];
   const handCards: GameCard[] = [];
@@ -991,8 +996,8 @@ export function playerDoPeng(
     return { done: false, msg: '碰牌需要恰好2张手牌' };
   }
   const tempGroupCards = [...handCards, sourceCard];
-  if (tempGroupCards.some(c => c.func === 'changeColor' || c.func === 'chance')) {
-    return { done: false, msg: '碰牌不能使用改色或机会牌' };
+  if (tempGroupCards.some(c => c.func !== null)) {
+    return { done: false, msg: '碰牌只能使用普通牌（不含癞子/改色/机会牌）' };
   }
   if (!isKeziCards(tempGroupCards)) {
     return { done: false, msg: '碰牌无法组成刻子' };
@@ -1039,6 +1044,9 @@ export function playerDoMingGang(
   const sourceCard = game.lastDiscardedCard;
   if (!sourceCard || sourceCard.uid !== param.sourceCardUid) {
     return { done: false, msg: '源打出牌不存在或已失效', skipNextTurn: false };
+  }
+  if (sourceCard.func !== null) {
+    return { done: false, msg: '明杠只能响应普通牌', skipNextTurn: false };
   }
 
   const handCopy = [...opPlayer.hand];

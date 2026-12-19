@@ -1795,13 +1795,14 @@ export function apply(ctx: Context, config: Config) {
       if (new Set(handUids).size !== 2) return '吃牌需要2张不同的手牌'
       const sourceCard = game.lastDiscardedCard
       if (!sourceCard || sourceCard.uid !== sourceUid) return '打出的牌不存在或已失效'
+      if (sourceCard.func !== null) return '吃牌只能响应普通牌'
       const srcIdx = room.pendingSourcePlayerUid ? getPlayerIdx(room, room.pendingSourcePlayerUid) : -1
       if (srcIdx === -1) return '无法确定出牌者'
       if (playerIdx !== (srcIdx + 1) % PLAYER_COUNT) return '只能吃上家的牌'
       const player = game.players[playerIdx]
       const picked = handUids.map(id => player.hand.find(c => c.uid === id))
       if (picked.some(c => !c)) return '手牌中没有指定的牌，请先查看「双龙手牌」'
-      if (picked.some(c => c!.func !== null && c!.func !== 'lai')) return '吃牌只能使用普通牌或癞子'
+      if (picked.some(c => c!.func !== null)) return '吃牌只能使用普通牌（不含癞子/改色/机会牌）'
       if (!isShunziCards([picked[0]!, picked[1]!, sourceCard])) return '所选牌无法与打出的牌组成顺子'
       if (!canChiPengGang(player.groups.length)) return '已拥有2个牌组，不能吃'
       const param: ChiOperateParam = { sourceCardUid: sourceUid, handCardUids: handUids }
@@ -1835,10 +1836,11 @@ export function apply(ctx: Context, config: Config) {
       if (new Set(handUids).size !== 2) return '碰牌需要2张不同的手牌'
       const sourceCard = game.lastDiscardedCard
       if (!sourceCard || sourceCard.uid !== sourceUid) return '打出的牌不存在或已失效'
+      if (sourceCard.func !== null) return '碰牌只能响应普通牌'
       const player = game.players[playerIdx]
       const picked = handUids.map(id => player.hand.find(c => c.uid === id))
       if (picked.some(c => !c)) return '手牌中没有指定的牌，请先查看「双龙手牌」'
-      if (picked.some(c => c!.func !== null && c!.func !== 'lai')) return '碰牌只能使用普通牌或癞子'
+      if (picked.some(c => c!.func !== null)) return '碰牌只能使用普通牌（不含癞子/改色/机会牌）'
       if (!isKeziCards([picked[0]!, picked[1]!, sourceCard])) return '所选牌无法与打出的牌组成刻子'
       if (!canChiPengGang(player.groups.length)) return '已拥有2个牌组，不能碰'
       const param: PengOperateParam = { sourceCardUid: sourceUid, handCardUids: handUids }
@@ -1872,6 +1874,7 @@ export function apply(ctx: Context, config: Config) {
       if (new Set(handUids).size !== 3) return '明杠需要3张不同的手牌'
       const sourceCard = game.lastDiscardedCard
       if (!sourceCard || sourceCard.uid !== sourceUid) return '打出的牌不存在或已失效'
+      if (sourceCard.func !== null) return '明杠只能响应普通牌'
       const player = game.players[playerIdx]
       const picked = handUids.map(id => player.hand.find(c => c.uid === id))
       if (picked.some(c => !c)) return '手牌中没有指定的牌，请先查看「双龙手牌」'
