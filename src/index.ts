@@ -443,6 +443,184 @@ function canAnGangWith(cards: GameCard[]): boolean {
   return false
 }
 
+// ---------- 吃/碰/明杠/暗杠：快捷候选（无参数自动执行；多选按序号） ----------
+
+interface OperationCandidate {
+  /** 需要从手牌（或手牌+摸牌区）取出的牌 uid，按升序排列 */
+  uids: number[]
+  cards: GameCard[]
+  /** 牌组类型标签：刻子/顺子/同花/同花刻/同花顺 */
+  typeLabel: string
+  /** 排序权重，越小越靠前（同花刻/同花顺 > 刻子 > 顺子 > 同花） */
+  priority: number
+}
+
+/** 展示候选组合的最大条数；超出部分提示用 uid 精确指定 */
+const MAX_OPERATION_CANDIDATES = 12
+
+function combinations<T>(arr: T[], k: number): T[][] {
+  const out: T[][] = []
+  const pick: T[] = []
+  const walk = (start: number) => {
+    if (pick.length === k) {
+      out.push([...pick])
+      return
+    }
+    for (let i = start; i <= arr.length - (k - pick.length); i++) {
+      pick.push(arr[i])
+      walk(i + 1)
+      pick.pop()
+    }
+  }
+  walk(0)
+  return out
+}
+
+function classifyCandidateType(cards: Card[]): { typeLabel: string; priority: number } {
+  const kezi = isKeziCards(cards)
+  const shunzi = isShunziCards(cards)
+  const tonghua = isTonghuaCards(cards)
+  if (kezi && tonghua) return { typeLabel: '同花刻', priority: 0 }
+  if (shunzi && tonghua) return { typeLabel: '同花顺', priority: 1 }
+  if (kezi) return { typeLabel: '刻子', priority: 2 }
+  if (shunzi) return { typeLabel: '顺子', priority: 3 }
+  if (tonghua) return { typeLabel: '同花', priority: 4 }
+  return { typeLabel: '牌组', priority: 9 }
+}
+
+function makeOperationCandidate(handCards: GameCard[], judgeCards: Card[]): OperationCandidate {
+  const sorted = [...handCards].sort((a, b) => a.uid - b.uid)
+  const { typeLabel, priority } = classifyCandidateType(judgeCards)
+  return { uids: sorted.map(c => c.uid), cards: sorted, typeLabel, priority }
+}
+
+function sortOperationCandidates(list: OperationCandidate[]): OperationCandidate[] {
+  const seen = new Set<string>()
+  const unique = list.filter(c => {
+    const key = c.uids.join(',')
+    if (seen.has(key)) return false
+    seen.add(key)
+    return true
+  })
+  unique.sort((a, b) => {
+    if (a.priority !== b.priority) return a.priority - b.priority
+    for (let i = 0; i < Math.min(a.uids.length, b.uids.length); i++) {
+      if (a.uids[i] !== b.uids[i]) return a.uids[i] - b.uids[i]
+    }
+    return 0
+  })
+  return unique
+}
+
+/** 手牌中所有可吃的 2 张普通牌组合（与打出的普通牌成顺子，不含癞子） */
+function buildChiCandidates(hand: GameCard[], outCard: GameCard): OperationCandidate[] {
+  if (outCard.func !== null) return []
+  const normals = hand.filter(c => c.func === null).sort((a, b) => a.uid - b.uid)
+  const list: OperationCandidate[] = []
+  for (const [a, b] of combinations(normals, 2)) {
+    const judge = [a, b, outCard]
+    if (isShunziCards(judge)) list.push(makeOperationCandidate([a, b], judge))
+  }
+  return sortOperationCandidates(list)
+}
+
+/** 手牌中所有可碰的 2 张普通牌组合（与打出的普通牌成刻子，不含癞子） */
+function buildPengCandidates(hand: GameCard[], outCard: GameCard): OperationCandidate[] {
+  if (outCard.func !== null) return []
+  const normals = hand.filter(c => c.func === null).sort((a, b) => a.uid - b.uid)
+  const list: OperationCandidate[] = []
+  for (const [a, b] of combinations(normals, 2)) {
+    const judge = [a, b, outCard]
+    if (isKeziCards(judge)) list.push(makeOperationCandidate([a, b], judge))
+  }
+  return sortOperationCandidates(list)
+}
+
+/** 手牌中所有可明杠的 3 张普通牌组合（与打出的普通牌成刻子/顺子且非同花，不含癞子） */
+function buildMingGangCandidates(hand: GameCard[], outCard: GameCard): OperationCandidate[] {
+  if (outCard.func !== null) return []
+  const normals = hand.filter(c => c.func === null).sort((a, b) => a.uid - b.uid)
+  const list: OperationCandidate[] = []
+  for (const [a, b, c] of combinations(normals, 3)) {
+    const judge = [a, b, c, outCard]
+    if ((isKeziCards(judge) || isShunziCards(judge)) && !isTonghuaCards(judge)) {
+      list.push(makeOperationCandidate([a, b, c], judge))
+    }
+  }
+  return sortOperationCandidates(list)
+}
+
+/** 手牌 + 摸牌区中所有可暗杠的 4 张普通牌组合（刻子/顺子/同花，不含癞子/改色/机会牌） */
+function buildAnGangCandidates(player: ShuangLongPlayer): OperationCandidate[] {
+  const available = [...player.hand, ...(player.pool ? [player.pool] : [])]
+    .filter(c => c.func === null)
+    .sort((a, b) => a.uid - b.uid)
+  const list: OperationCandidate[] = []
+  for (const quad of combinations(available, 4)) {
+    if (isKeziCards(quad) || isShunziCards(quad) || isTonghuaCards(quad)) {
+      list.push(makeOperationCandidate(quad, quad))
+    }
+  }
+  return sortOperationCandidates(list)
+}
+
+/** 单张候选牌展示：♠7[12] */
+function formatCandidateCard(c: GameCard): string {
+  return `${formatCardShort(c)}[${c.uid}]`
+}
+
+/** 多选提示：列出前 MAX_OPERATION_CANDIDATES 种，用户发送「指令 序号」即可选择 */
+function formatOperationCandidates(
+  cmd: string,
+  noun: string,
+  candidates: OperationCandidate[],
+  uidCount: number,
+  outCard?: GameCard,
+): string {
+  const listed = candidates.slice(0, MAX_OPERATION_CANDIDATES)
+  const placeholder = Array.from({ length: uidCount }, (_, i) => `<uid${i + 1}>`).join(',')
+  const outText = outCard ? ` + 打出 ${formatCandidateCard(outCard)}` : ''
+  const lines = [`当前共有 ${candidates.length} 种${noun}组合，请发送「${cmd} <序号>」选择：`]
+  listed.forEach((cand, i) => {
+    const cardsText = cand.cards.map(formatCandidateCard).join(' ')
+    lines.push(`${i + 1}. ${cardsText}${outText}（${cand.typeLabel}）`)
+  })
+  if (candidates.length > listed.length) {
+    lines.push(`仅列出前 ${listed.length} 种；其余请发送「${cmd} ${placeholder}」直接指定`
+      + `（uid 见「双龙手牌」）`)
+  } else {
+    lines.push(`也可发送「${cmd} ${placeholder}」直接指定（uid 见「双龙手牌」）`)
+  }
+  return lines.join('\n')
+}
+
+/**
+ * 解析「快捷候选序号」：仅当只传了单个纯数字参数且没有附加参数时生效。
+ * 旧版 uid 列表语法需要逗号分隔（如 1,2,3），因此单数字不会与手牌 uid 语法冲突。
+ */
+function parseCandidateIndexArg(raw?: string, hasExtraArg = false): number | null {
+  if (hasExtraArg || raw === undefined) return null
+  const s = String(raw).trim()
+  if (!/^\d+$/.test(s)) return null
+  return parseInt(s, 10)
+}
+
+/** 按序号从候选列表中选取；越界时返回报错文案 */
+function pickCandidateByIndex(
+  cmd: string,
+  candidates: OperationCandidate[],
+  index: number,
+): { candidate?: OperationCandidate; error?: string } {
+  const maxPickable = Math.min(candidates.length, MAX_OPERATION_CANDIDATES)
+  if (index < 1 || index > maxPickable) {
+    const scope = candidates.length > maxPickable
+      ? `已列出前 ${maxPickable} 种，共 ${candidates.length} 种`
+      : `当前共 ${candidates.length} 种`
+    return { error: `序号 ${index} 超出范围（${scope}）；请重新发送「${cmd}」查看候选列表` }
+  }
+  return { candidate: candidates[index - 1] }
+}
+
 /** 创建并注册新房间（guildId 传 '' 表示私聊等无群场景，不绑定群）；房主即唯一成员 */
 function createRoomRecord(guildId: string, platform: string, ownerUid: string, mode: 'withColor' | 'noColor'): Room {
   const roomId = nextRoomId++
@@ -658,7 +836,13 @@ function getPlayerOperations(room: Room, playerIdx: number): string {
       ops.push('明杠')
     }
     ops.push('过')
-    return `可用操作：\n${ops.join('\n')}`
+    const quickCmds = ops
+      .filter(o => o === '碰' || o === '吃' || o === '明杠')
+      .map(o => `双龙${o}`)
+    const quickNote = quickCmds.length
+      ? `（快捷指令：${quickCmds.join(' / ')}，无参数自动执行，多选时按提示序号）`
+      : ''
+    return `可用操作：\n${ops.join('\n')}${quickNote ? `\n${quickNote}` : ''}`
   }
 
   if (isHuConfirm) {
@@ -729,7 +913,10 @@ function getPlayerOperations(room: Room, playerIdx: number): string {
     if ((player.pool && player.pool.func !== null) || hand.some(c => c.func !== null)) {
       ops.push('功能牌（用「双龙出牌」使用）')
     }
-    return `可用操作：\n${ops.join('\n')}\n${describeTingPai(game, playerIdx)}`
+    const quickNote = ops.includes('暗杠')
+      ? '\n（快捷指令：双龙暗杠，无参数自动执行，多选时按提示序号）'
+      : ''
+    return `可用操作：\n${ops.join('\n')}${quickNote}\n${describeTingPai(game, playerIdx)}`
   }
 
   return '可用操作：\n无'
@@ -1632,10 +1819,10 @@ export function apply(ctx: Context, config: Config) {
 【私聊指令 - 游戏操作】（请在私聊中使用）
   双龙手牌            - 查看自己的手牌、摸牌区、已成型牌组
   双龙出牌 [牌uid]    - 出牌/使用功能牌（唯一功能牌入口）：无参数=打出摸牌区；指定功能牌uid=使用该功能牌（按提示操作）。例：双龙出牌 / 双龙出牌 123
-  双龙吃 <手牌uids> <源uid> - 吃牌（响应时使用），uids用逗号分隔。例：双龙吃 101,102 103
-  双龙碰 <手牌uids> <源uid> - 碰牌（响应时使用）。例：双龙碰 201,202 203
-  双龙明杠 <手牌uids> [源uid] - 明杠（响应时使用），3张手牌。例：双龙明杠 301,302,303 304
-  双龙暗杠 <手牌uids> - 暗杠（自己回合内），4张手牌。例：双龙暗杠 401,402,403,404
+  双龙吃 [手牌uids] [源uid] - 吃牌（响应时使用）。无参数自动执行唯一组合；多选时发送 双龙吃 <序号>；也可用 双龙吃 101,102 [103]
+  双龙碰 [手牌uids] [源uid] - 碰牌（响应时使用）。无参数自动执行唯一组合；多选时发送 双龙碰 <序号>；也可用 双龙碰 201,202 [203]
+  双龙明杠 [手牌uids] [源uid] - 明杠（响应时使用），3张手牌。无参数自动执行唯一组合；多选时发送 双龙明杠 <序号>；也可用 双龙明杠 301,302,303 [304]
+  双龙暗杠 [手牌uids] - 暗杠（自己回合内），4张手牌。无参数自动执行唯一组合；多选时发送 双龙暗杠 <序号>；也可用 双龙暗杠 401,402,403,404
   双龙补杠 <组id> <手牌uid> - 补杠。例：双龙补杠 1 501
   双龙胡             - 胡牌（响应别人打出或确认自摸）。例：双龙胡
   双龙过             - 放弃当前操作（响应或放弃胡牌）。例：双龙过
@@ -1657,6 +1844,8 @@ export function apply(ctx: Context, config: Config) {
   · 所有需要指定牌uid的操作，请先使用 双龙手牌 获取对应牌的uid。
   · 别人打出的牌uid会在群聊中显示，请从提示中获取（例如 "打出[123]"）。
   · 手牌uids 若有多个，用英文逗号分隔，不含空格。
+  · 吃/碰/明杠/暗杠支持无参数自动选择：只有一种组合时直接执行；有多种时按提示发送「指令 序号」（如 双龙暗杠 1）选择。
+  · 也可继续用 手牌uids 写法直接指定；源uid可省略，默认取最近打出的牌。
   · 单人模式：无需开房，直接"双龙开始 单人"即可自动建房开局，默认无改色，可追加 改色/无改色 指定颜色（例："双龙开始 单人 改色"；也可沿用先开房再开始的旧流程）；其余三家由AI代玩（AI不胡、不补杠、响应默认过）。此模式不计入排行榜分数。
   · 单人高级模式：直接"双龙开始 单人高级"即可（默认无改色，可追加 改色/无改色，如"双龙开始 单人高级 改色"），AI 会尽力组牌胡牌（吃碰杠、机会牌选最优候选、向听最优弃牌）；不计分、不入排行榜；起胡倍率与普通模式一致（改色房按改色门槛、无改色房按无改色门槛），仅全局首次胡牌须凑够番型倍率。
   · 起胡门槛：仅整局首次胡牌须达到场次起胡倍率；首次胡牌出现后，后续任何胡牌不再校验倍率门槛。
@@ -1775,8 +1964,8 @@ export function apply(ctx: Context, config: Config) {
       return `${handView}\n\n${opsView}\n\n${prompt}`
     })
 
-  ctx.command('双龙吃 <手牌uids:string> <源牌uid:number>', '吃牌（私聊）')
-    .action(async ({ session }, handUidsStr, sourceUid) => {
+  ctx.command('双龙吃 [手牌uids:string] [源牌uid:number]', '吃牌（私聊）：无参数自动选择，多选时按提示序号')
+    .action(async ({ session }, rawHandUidsStr, sourceUid) => {
       if (!session) return '无法获取会话信息'
       if (session.guildId) return '请私聊使用此指令'
       if (!session.userId) return '无法获取用户信息'
@@ -1790,22 +1979,39 @@ export function apply(ctx: Context, config: Config) {
         return '当前不允许吃牌'
       }
 
-      const handUids = handUidsStr.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n))
-      if (handUids.length !== 2) return '需要恰好2张手牌uid'
-      if (new Set(handUids).size !== 2) return '吃牌需要2张不同的手牌'
       const sourceCard = game.lastDiscardedCard
-      if (!sourceCard || sourceCard.uid !== sourceUid) return '打出的牌不存在或已失效'
+      if (!sourceCard) return '打出的牌不存在或已失效'
       if (sourceCard.func !== null) return '吃牌只能响应普通牌'
+      if (sourceUid !== undefined && sourceCard.uid !== sourceUid) return '打出的牌不存在或已失效'
       const srcIdx = room.pendingSourcePlayerUid ? getPlayerIdx(room, room.pendingSourcePlayerUid) : -1
       if (srcIdx === -1) return '无法确定出牌者'
       if (playerIdx !== (srcIdx + 1) % PLAYER_COUNT) return '只能吃上家的牌'
       const player = game.players[playerIdx]
+      if (!canChiPengGang(player.groups.length)) return '已拥有2个牌组，不能吃'
+
+      const rawHandUids = rawHandUidsStr?.trim() ?? ''
+      const indexArg = parseCandidateIndexArg(rawHandUidsStr, sourceUid !== undefined)
+      let handUids: number[]
+      if (!rawHandUids) {
+        const candidates = buildChiCandidates(player.hand, sourceCard)
+        if (candidates.length === 0) return '当前没有可吃的普通牌组合（癞子/改色/机会牌不计入吃牌）'
+        if (candidates.length > 1) return formatOperationCandidates('双龙吃', '吃牌', candidates, 2, sourceCard)
+        handUids = candidates[0].uids
+      } else if (indexArg !== null) {
+        const candidates = buildChiCandidates(player.hand, sourceCard)
+        const picked = pickCandidateByIndex('双龙吃', candidates, indexArg)
+        if (picked.error) return picked.error
+        handUids = picked.candidate!.uids
+      } else {
+        handUids = rawHandUids.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n))
+      }
+      if (handUids.length !== 2) return '需要恰好2张手牌uid'
+      if (new Set(handUids).size !== 2) return '吃牌需要2张不同的手牌'
       const picked = handUids.map(id => player.hand.find(c => c.uid === id))
       if (picked.some(c => !c)) return '手牌中没有指定的牌，请先查看「双龙手牌」'
       if (picked.some(c => c!.func !== null)) return '吃牌只能使用普通牌（不含癞子/改色/机会牌）'
       if (!isShunziCards([picked[0]!, picked[1]!, sourceCard])) return '所选牌无法与打出的牌组成顺子'
-      if (!canChiPengGang(player.groups.length)) return '已拥有2个牌组，不能吃'
-      const param: ChiOperateParam = { sourceCardUid: sourceUid, handCardUids: handUids }
+      const param: ChiOperateParam = { sourceCardUid: sourceCard.uid, handCardUids: handUids }
 
       room.pendingChoices.set(session.userId, { playerUid: session.userId, op: 'chi', params: param })
       await broadcastRoomMessage(room, ctx, `玩家 ${session.userId} 选择吃牌`)
@@ -1816,8 +2022,8 @@ export function apply(ctx: Context, config: Config) {
       return '您的选择已记录，等待其他玩家'
     })
 
-  ctx.command('双龙碰 <手牌uids:string> <源牌uid:number>', '碰牌（私聊）')
-    .action(async ({ session }, handUidsStr, sourceUid) => {
+  ctx.command('双龙碰 [手牌uids:string] [源牌uid:number]', '碰牌（私聊）：无参数自动选择，多选时按提示序号')
+    .action(async ({ session }, rawHandUidsStr, sourceUid) => {
       if (!session) return '无法获取会话信息'
       if (session.guildId) return '请私聊使用此指令'
       if (!session.userId) return '无法获取用户信息'
@@ -1831,19 +2037,36 @@ export function apply(ctx: Context, config: Config) {
         return '当前不允许碰牌'
       }
 
-      const handUids = handUidsStr.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n))
+      const sourceCard = game.lastDiscardedCard
+      if (!sourceCard) return '打出的牌不存在或已失效'
+      if (sourceCard.func !== null) return '碰牌只能响应普通牌'
+      if (sourceUid !== undefined && sourceCard.uid !== sourceUid) return '打出的牌不存在或已失效'
+      const player = game.players[playerIdx]
+      if (!canChiPengGang(player.groups.length)) return '已拥有2个牌组，不能碰'
+
+      const rawHandUids = rawHandUidsStr?.trim() ?? ''
+      const indexArg = parseCandidateIndexArg(rawHandUidsStr, sourceUid !== undefined)
+      let handUids: number[]
+      if (!rawHandUids) {
+        const candidates = buildPengCandidates(player.hand, sourceCard)
+        if (candidates.length === 0) return '当前没有可碰的普通牌组合（癞子/改色/机会牌不计入碰牌）'
+        if (candidates.length > 1) return formatOperationCandidates('双龙碰', '碰牌', candidates, 2, sourceCard)
+        handUids = candidates[0].uids
+      } else if (indexArg !== null) {
+        const candidates = buildPengCandidates(player.hand, sourceCard)
+        const picked = pickCandidateByIndex('双龙碰', candidates, indexArg)
+        if (picked.error) return picked.error
+        handUids = picked.candidate!.uids
+      } else {
+        handUids = rawHandUids.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n))
+      }
       if (handUids.length !== 2) return '需要恰好2张手牌uid'
       if (new Set(handUids).size !== 2) return '碰牌需要2张不同的手牌'
-      const sourceCard = game.lastDiscardedCard
-      if (!sourceCard || sourceCard.uid !== sourceUid) return '打出的牌不存在或已失效'
-      if (sourceCard.func !== null) return '碰牌只能响应普通牌'
-      const player = game.players[playerIdx]
       const picked = handUids.map(id => player.hand.find(c => c.uid === id))
       if (picked.some(c => !c)) return '手牌中没有指定的牌，请先查看「双龙手牌」'
       if (picked.some(c => c!.func !== null)) return '碰牌只能使用普通牌（不含癞子/改色/机会牌）'
       if (!isKeziCards([picked[0]!, picked[1]!, sourceCard])) return '所选牌无法与打出的牌组成刻子'
-      if (!canChiPengGang(player.groups.length)) return '已拥有2个牌组，不能碰'
-      const param: PengOperateParam = { sourceCardUid: sourceUid, handCardUids: handUids }
+      const param: PengOperateParam = { sourceCardUid: sourceCard.uid, handCardUids: handUids }
 
       room.pendingChoices.set(session.userId, { playerUid: session.userId, op: 'peng', params: param })
       await broadcastRoomMessage(room, ctx, `玩家 ${session.userId} 选择碰牌`)
@@ -1854,8 +2077,8 @@ export function apply(ctx: Context, config: Config) {
       return '您的选择已记录，等待其他玩家'
     })
 
-  ctx.command('双龙明杠 <手牌uids:string> [源牌uid:number]', '明杠（私聊）')
-    .action(async ({ session }, handUidsStr, sourceUid) => {
+  ctx.command('双龙明杠 [手牌uids:string] [源牌uid:number]', '明杠（私聊）：无参数自动选择，多选时按提示序号')
+    .action(async ({ session }, rawHandUidsStr, sourceUid) => {
       if (!session) return '无法获取会话信息'
       if (session.guildId) return '请私聊使用此指令'
       if (!session.userId) return '无法获取用户信息'
@@ -1869,13 +2092,33 @@ export function apply(ctx: Context, config: Config) {
         return '当前不允许明杠'
       }
 
-      const handUids = handUidsStr.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n))
+      const sourceCard = game.lastDiscardedCard
+      if (!sourceCard) return '打出的牌不存在或已失效'
+      if (sourceCard.func !== null) return '明杠只能响应普通牌'
+      if (sourceUid !== undefined && sourceCard.uid !== sourceUid) return '打出的牌不存在或已失效'
+      const player = game.players[playerIdx]
+      if (!canChiPengGang(player.groups.length)) return '已拥有2个牌组，不能明杠'
+
+      const rawHandUids = rawHandUidsStr?.trim() ?? ''
+      const indexArg = parseCandidateIndexArg(rawHandUidsStr, sourceUid !== undefined)
+      let handUids: number[]
+      if (!rawHandUids) {
+        const candidates = buildMingGangCandidates(player.hand, sourceCard)
+        if (candidates.length === 0) {
+          return '当前没有可明杠的普通牌组合（需3张普通牌与打出的牌组成刻子/顺子且非同花，不含癞子/改色/机会牌）'
+        }
+        if (candidates.length > 1) return formatOperationCandidates('双龙明杠', '明杠', candidates, 3, sourceCard)
+        handUids = candidates[0].uids
+      } else if (indexArg !== null) {
+        const candidates = buildMingGangCandidates(player.hand, sourceCard)
+        const picked = pickCandidateByIndex('双龙明杠', candidates, indexArg)
+        if (picked.error) return picked.error
+        handUids = picked.candidate!.uids
+      } else {
+        handUids = rawHandUids.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n))
+      }
       if (handUids.length !== 3) return '明杠需要3张手牌uid'
       if (new Set(handUids).size !== 3) return '明杠需要3张不同的手牌'
-      const sourceCard = game.lastDiscardedCard
-      if (!sourceCard || sourceCard.uid !== sourceUid) return '打出的牌不存在或已失效'
-      if (sourceCard.func !== null) return '明杠只能响应普通牌'
-      const player = game.players[playerIdx]
       const picked = handUids.map(id => player.hand.find(c => c.uid === id))
       if (picked.some(c => !c)) return '手牌中没有指定的牌，请先查看「双龙手牌」'
       if (picked.some(c => c!.func === 'lai')) return '明杠不能使用癞子'
@@ -1883,9 +2126,8 @@ export function apply(ctx: Context, config: Config) {
       const all = [picked[0]!, picked[1]!, picked[2]!, sourceCard]
       if (!(isKeziCards(all) || isShunziCards(all))) return '所选牌无法与打出的牌组成明杠（需为刻子或顺子）'
       if (isTonghuaCards(all)) return '明杠不能形成同花牌组'
-      if (!canChiPengGang(player.groups.length)) return '已拥有2个牌组，不能明杠'
       const param: GangOperateParam = {
-        sourceCardUid: sourceUid,
+        sourceCardUid: sourceCard.uid,
         handCardUids: handUids,
         groupType: 'kezi', // 引擎按实际牌面判定类型
         isAnGang: false,
@@ -1998,8 +2240,8 @@ export function apply(ctx: Context, config: Config) {
       return '当前无需操作'
     })
 
-  ctx.command('双龙暗杠 <手牌uids:string>', '暗杠（私聊）')
-    .action(async ({ session }, handUidsStr) => {
+  ctx.command('双龙暗杠 [手牌uids:string]', '暗杠（私聊）：无参数自动选择，多选时按提示序号')
+    .action(async ({ session }, rawHandUidsStr) => {
       if (!session) return '无法获取会话信息'
       if (session.guildId) return '请私聊使用此指令'
       if (!session.userId) return '无法获取用户信息'
@@ -2015,11 +2257,28 @@ export function apply(ctx: Context, config: Config) {
       if (p.isHu) return '您已胡牌，当前为自动摸打回合，不能暗杠'
       if (room.pendingHuConfirmUid === session.userId) return '当前有待确认的胡牌，请先使用「双龙胡」或「双龙过」'
       if (room.huPlayerPendingChoice && room.huPlayerPendingChoice.playerUid === session.userId) return '请先使用「双龙胡牌选择」完成当前选择'
+      if (!canChiPengGang(p.groups.length)) return '已拥有2个牌组，不能暗杠'
 
-      const handUids = handUidsStr.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n))
+      const rawHandUids = rawHandUidsStr?.trim() ?? ''
+      const indexArg = parseCandidateIndexArg(rawHandUidsStr)
+      let handUids: number[]
+      if (!rawHandUids) {
+        const candidates = buildAnGangCandidates(p)
+        if (candidates.length === 0) {
+          return '当前没有可暗杠的牌组（需4张普通牌组成刻子/顺子/同花，不含癞子/改色/机会牌）'
+        }
+        if (candidates.length > 1) return formatOperationCandidates('双龙暗杠', '暗杠', candidates, 4)
+        handUids = candidates[0].uids
+      } else if (indexArg !== null) {
+        const candidates = buildAnGangCandidates(p)
+        const picked = pickCandidateByIndex('双龙暗杠', candidates, indexArg)
+        if (picked.error) return picked.error
+        handUids = picked.candidate!.uids
+      } else {
+        handUids = rawHandUids.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n))
+      }
       if (handUids.length !== 4) return '暗杠需要4张手牌uid'
       if (new Set(handUids).size !== 4) return '暗杠需要4张不同的手牌uid'
-      if (!canChiPengGang(p.groups.length)) return '已拥有2个牌组，不能暗杠'
       const poolCards = p.pool ? [p.pool] : []
       const picked = handUids.map(id => [...p.hand, ...poolCards].find(c => c.uid === id))
       if (picked.some(c => !c)) return '手牌中没有指定的牌，请先查看「双龙手牌」'
