@@ -624,6 +624,168 @@ function formatAddGangCandidates(candidates: AddGangCandidate[]): string {
   return lines.join('\n')
 }
 
+// ---------- 改色牌：候选（手牌 / 牌组前4张普通牌） ----------
+
+/** 花色+点数文本（不带 uid，如 ♦5） */
+function formatSuitRank(rank: number, suit: number): string {
+  const rankStr = RANK_MAP[rank] || String(rank)
+  const suitStr = SUIT_MAP[suit] || ''
+  return `${suitStr}${rankStr}`
+}
+
+const SUIT_SYMBOL_MAP: Record<string, number> = {
+  '♠': 0, '黑桃': 0,
+  '♦': 1, '方块': 1, '方片': 1,
+  '♥': 2, '红桃': 2, '红心': 2,
+  '♣': 3, '梅花': 3,
+}
+
+/** 仅解析花色符号/中文名（不解析数字，避免与选项序号混淆）；也容忍 ♦5 这类带点数的输入 */
+function parseSuitSymbolInput(input: string): number | null {
+  const s = String(input ?? '').trim()
+  if (!s) return null
+  if (SUIT_SYMBOL_MAP[s] !== undefined) return SUIT_SYMBOL_MAP[s]
+  const first = Array.from(s)[0]
+  return SUIT_SYMBOL_MAP[first] !== undefined ? SUIT_SYMBOL_MAP[first] : null
+}
+
+/** 牌组中某张可改色牌的新花色选项 */
+interface ColorSuitOption {
+  suit: number
+  /** 改后牌面（如 ♦5） */
+  cardLabel: string
+  /** 改后牌组类型（如 同花顺x3） */
+  resultLabel: string
+  /** 牌组类型权重，越小越优（同花刻0/同花顺1/刻子2/顺子3/同花4） */
+  priority: number
+  /** 是否比当前牌组类型更优 */
+  improved: boolean
+}
+
+/** 牌组中可改色的单张普通牌（附3个合法新花色选项） */
+interface ColorGroupCardChoice {
+  groupId: number
+  /** 组内下标（0起始，仅前4张） */
+  index: number
+  card: GameCard
+  /** 当前牌组描述（如 顺子x3） */
+  groupLabel: string
+  suitOptions: ColorSuitOption[]
+}
+
+/** 手牌中可改色的普通牌（按 uid 排序；癞子/改色/机会牌不可改色） */
+function buildColorHandTargets(player: ShuangLongPlayer): GameCard[] {
+  return player.hand
+    .filter(c => c.func === null && c.suit !== undefined)
+    .sort((a, b) => a.uid - b.uid)
+}
+
+/**
+ * 牌组中可改色的目标牌：每个牌组前4张普通牌；全同花牌组不参与（改色会破坏同花，走换一张/跳过兜底）。
+ * 每张牌附带改后仍合法的3个新花色选项，并标注是否提升牌组类型。
+ */
+function buildColorGroupChoices(player: ShuangLongPlayer): {
+  choices: ColorGroupCardChoice[]
+  tonghuaGroupIds: number[]
+  totalGroups: number
+} {
+  const choices: ColorGroupCardChoice[] = []
+  const tonghuaGroupIds: number[] = []
+  const groups = [...player.groups].sort((a, b) => a.groupId - b.groupId)
+  for (const g of groups) {
+    if (isTonghuaCards(g.cards)) {
+      tonghuaGroupIds.push(g.groupId)
+      continue
+    }
+    const baseType = classifyCandidateType(g.cards)
+    const groupLabel = `${GROUP_TYPE_MAP[g.type] || baseType.typeLabel}x${g.cards.length}`
+    const limit = Math.min(4, g.cards.length)
+    for (let idx = 0; idx < limit; idx++) {
+      const card = g.cards[idx] as GameCard
+      if (card.func) continue
+      if (card.suit === undefined) continue
+      const oldSuit = card.suit
+      const suitOptions: ColorSuitOption[] = []
+      for (let newSuit = 0; newSuit < 4; newSuit++) {
+        if (newSuit === oldSuit) continue
+        card.suit = newSuit as Suit
+        const valid = isKeziCards(g.cards) || isShunziCards(g.cards) || isTonghuaCards(g.cards)
+        const afterType = valid ? classifyCandidateType(g.cards) : null
+        card.suit = oldSuit
+        if (!afterType) continue
+        suitOptions.push({
+          suit: newSuit,
+          cardLabel: formatSuitRank(card.rank, newSuit),
+          resultLabel: `${afterType.typeLabel}x${g.cards.length}`,
+          priority: afterType.priority,
+          improved: afterType.priority < baseType.priority,
+        })
+      }
+      if (suitOptions.length === 0) continue
+      suitOptions.sort((a, b) => a.priority - b.priority || a.suit - b.suit)
+      choices.push({ groupId: g.groupId, index: idx, card, groupLabel, suitOptions })
+    }
+  }
+  return { choices, tonghuaGroupIds, totalGroups: groups.length }
+}
+
+/** 牌组牌候选展示：牌组#1（顺子x3）第2张 ♦6[201] */
+function formatColorGroupCardChoice(ch: ColorGroupCardChoice): string {
+  return `牌组#${ch.groupId}（${ch.groupLabel}）第${ch.index + 1}张 ${formatCandidateCard(ch.card)}`
+}
+
+/** 已胡自动回合 · 改牌组花色的平铺候选（每行 = 某张牌改到某个新花色） */
+interface HuColorCandidate {
+  groupId: number
+  index: number
+  card: GameCard
+  suit: number
+  cardLabel: string
+  resultLabel: string
+  priority: number
+  improved: boolean
+}
+
+function buildHuColorCandidates(player: ShuangLongPlayer): {
+  candidates: HuColorCandidate[]
+  tonghuaGroupIds: number[]
+  totalGroups: number
+} {
+  const { choices, tonghuaGroupIds, totalGroups } = buildColorGroupChoices(player)
+  const candidates: HuColorCandidate[] = []
+  for (const ch of choices) {
+    for (const opt of ch.suitOptions) {
+      candidates.push({
+        groupId: ch.groupId,
+        index: ch.index,
+        card: ch.card,
+        suit: opt.suit,
+        cardLabel: opt.cardLabel,
+        resultLabel: opt.resultLabel,
+        priority: opt.priority,
+        improved: opt.improved,
+      })
+    }
+  }
+  // 提升牌组类型的排在前面，其余按牌组类型/组id/位置/花色
+  candidates.sort((a, b) => {
+    if (a.improved !== b.improved) return a.improved ? -1 : 1
+    if (a.priority !== b.priority) return a.priority - b.priority
+    if (a.groupId !== b.groupId) return a.groupId - b.groupId
+    if (a.index !== b.index) return a.index - b.index
+    return a.suit - b.suit
+  })
+  return { candidates, tonghuaGroupIds, totalGroups }
+}
+
+/** 已胡自动回合候选字母序号（最多展示 MAX_OPERATION_CANDIDATES 个） */
+const HUICOLOR_LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'
+function parseHuColorLetter(input: string): number {
+  const s = String(input ?? '').trim()
+  if (!/^[A-Za-z]$/.test(s)) return -1
+  return HUICOLOR_LETTERS.indexOf(s.toUpperCase())
+}
+
 /** 单张候选牌展示：♠7[12] */
 function formatCandidateCard(c: GameCard): string {
   return `${formatCardShort(c)}[${c.uid}]`
@@ -929,7 +1091,7 @@ function getPlayerOperations(room: Room, playerIdx: number): string {
       return `可用操作（机会牌）：\n从候选牌中输入序号或 uid（与序号重叠时写 u<uid>）\n请使用「双龙胡牌选择 <序号或uid>」`
     }
     if (hpChoice.type === 'changeColor') {
-      return `可用操作（改色牌 · 已胡自动回合）：\n2.修改牌组（格式：2,组id,第几张(0开始),花色序号0-3；目标须为普通牌且必须换花色，改后摸一张牌）\n跳过（弃置改色牌，不摸牌；同花牌组改色按跳过兜底）\n请使用「双龙胡牌选择 <选项>」`
+      return `可用操作（改色牌 · 已胡自动回合）：\n改牌组（发送「双龙胡牌选择 改牌组」查看可改色的牌组牌，再发送「双龙胡牌选择 <字母>」选择；改后摸一张牌，★=提升牌组类型）\n跳过（发送「双龙胡牌选择 跳过」，弃置改色牌且不摸牌；同花牌组改色按跳过兜底）\n旧写法：双龙胡牌选择 2,组id,第几张(0开始),花色序号0-3`
     }
   }
 
@@ -1891,7 +2053,7 @@ export function apply(ctx: Context, config: Config) {
   双龙认输            - 认输（需达到单场负分阈值）。例：双龙认输
   双龙操作            - 查看当前可执行操作列表（包括响应、自摸、正常回合的可用操作）
   双龙记牌            - 查看剩余可见牌分布（牌堆+其他玩家手牌/摸牌区）
-  双龙胡牌选择 <选项> - 胡牌后自动回合中选择操作（胡/补杠/打出/改色/机会选择）。例：双龙胡牌选择 胡
+  双龙胡牌选择 <选项> - 胡牌后自动回合中选择操作（胡/补杠/打出/改色/机会选择）。例：双龙胡牌选择 胡；已胡后改色：先发 双龙胡牌选择 改牌组 查看候选字母，再发 双龙胡牌选择 A
 
 【通用指令】
   双龙昵称 <昵称>     - 设置排行榜显示的昵称。例：双龙昵称 张三
@@ -1911,7 +2073,8 @@ export function apply(ctx: Context, config: Config) {
   · 单人模式：无需开房，直接"双龙开始 单人"即可自动建房开局，默认无改色，可追加 改色/无改色 指定颜色（例："双龙开始 单人 改色"；也可沿用先开房再开始的旧流程）；其余三家由AI代玩（AI不胡、不补杠、响应默认过）。此模式不计入排行榜分数。
   · 单人高级模式：直接"双龙开始 单人高级"即可（默认无改色，可追加 改色/无改色，如"双龙开始 单人高级 改色"），AI 会尽力组牌胡牌（吃碰杠、机会牌选最优候选、向听最优弃牌）；不计分、不入排行榜；起胡倍率与普通模式一致（改色房按改色门槛、无改色房按无改色门槛），仅全局首次胡牌须凑够番型倍率。
   · 起胡门槛：仅整局首次胡牌须达到场次起胡倍率；首次胡牌出现后，后续任何胡牌不再校验倍率门槛。
-  · 改色牌：目标只能是普通牌（癞子等功能牌不可改色），且必须换成不同花色；目标牌组全为同花时改色会破坏同花牌组，自动按「换一张」兜底（已胡后不能摸牌，按「跳过」处理）。`
+  · 改色牌：目标只能是普通牌（癞子等功能牌不可改色），且必须换成不同花色；目标牌组全为同花时改色会破坏同花牌组，自动按「换一张」兜底（已胡后不能摸牌，按「跳过」处理）。
+  · 改色快捷选择：使用改色牌后直接回复 1 换一张 / 2 改手牌 / 3 改牌组，机器人会列出可选目标与改后牌型（★=提升牌组类型），回复序号即可（也可回复花色符号 ♠/♦/♥/♣）；改牌组无需自己查组id/位置/花色序号。已胡自动回合：先发「双龙胡牌选择 改牌组」查看候选，再发「双龙胡牌选择 A/B/C...」选择。旧写法 2,手牌uid,花色序号 / 3,组id,第几张,花色序号 / 双龙胡牌选择 2,组id,第几张,花色序号 仍兼容。`
     })
 
   // ===================== 私聊指令 =====================
@@ -1955,7 +2118,7 @@ export function apply(ctx: Context, config: Config) {
           return `当前有待完成的胡牌自动回合选择，请使用「双龙胡牌选择 <选项>」（可选：${opts.join('、')}）`
         }
         if (room.huPlayerPendingChoice.type === 'chance') return '当前有待选择的机会牌，请使用「双龙胡牌选择 <候选uid或序号>」'
-        return '当前有待处理的改色牌，请使用「双龙胡牌选择 <选项>」'
+        return '当前有待处理的改色牌，请使用「双龙胡牌选择 改牌组」查看候选或发送「双龙胡牌选择 跳过」'
       }
       if (player.isHu) return '您已胡牌，当前为自动摸打回合，无需手动出牌'
 
@@ -2710,10 +2873,14 @@ export function apply(ctx: Context, config: Config) {
       }
 
       // ================================================================
-      // 情况二：改色牌（changeColor）——已胡后只能改牌组前4张花色（改后摸一张）或跳过（弃置且不摸牌）
+      // 情况二：改色牌（changeColor）——已胡后可改牌组前4张普通牌花色（改后摸一张）或跳过
+      // 推荐：先发「双龙胡牌选择 改牌组」查看候选（★为提升牌组类型），再发「双龙胡牌选择 A/B/C...」选择
+      // 兼容旧写法：双龙胡牌选择 2,组id,第几张(0开始),花色序号(0-3)
       // ================================================================
       if (choice.type === 'changeColor') {
-        if (option === '跳过' || option === 'skip' || option === '0' || option === 'pass') {
+        const optionText = String(option ?? '').trim()
+        const doSkip = async (msg?: string) => {
+          if (msg) await session.send(msg)
           // 跳过：弃置改色牌且不摸牌，本回合结束，轮到下家
           player.pool = null
           room.huPlayerPendingChoice = null
@@ -2724,22 +2891,16 @@ export function apply(ctx: Context, config: Config) {
           }
           game.currentPlayerIndex = (game.currentPlayerIndex + 1) % PLAYER_COUNT
           await executeCurrentTurn(room, ctx)
-          return
-        } else if (option.startsWith('2,') || option.startsWith('2，')) {
-          const parts = option.substring(2).split(/[,，]/).map(s => parseInt(s.trim(), 10))
-          if (parts.length !== 3 || parts.some(n => isNaN(n)) || parts[2] < 0 || parts[2] > 3) {
-            return '格式错误，请输入 2,组id,第几张(0开始),花色序号(0-3)'
-          }
-          const [groupId, cardIndex, newSuit] = parts
+        }
+        /** 执行已胡后的牌组改色；返回错误文案则保留原挂起状态，返回 null 表示已处理完毕 */
+        const performGroupColorChange = async (groupId: number, cardIndex: number, newSuit: number): Promise<string | null> => {
           const group = player.groups.find(g => g.groupId === groupId)
-          if (!group) {
-            return '找不到该牌组，请重新输入（格式：2,组id,索引,花色）'
-          }
+          if (!group) return '找不到该牌组，请重新输入（格式：2,组id,索引,花色）'
           if (cardIndex < 0 || cardIndex >= Math.min(4, group.cards.length)) {
             return '牌索引无效，只能修改前4张，请重新输入（格式：2,组id,索引,花色）'
           }
           const targetCard = group.cards[cardIndex]
-          if (targetCard.func !== null) {
+          if (targetCard.func !== null && targetCard.func !== undefined) {
             return '改色目标只能是普通牌（癞子等功能牌不可改色），请重新输入（格式：2,组id,索引,花色）'
           }
           if (targetCard.suit === undefined) {
@@ -2750,17 +2911,8 @@ export function apply(ctx: Context, config: Config) {
           }
           // 牌组全为同花：改色换花色会破坏同花牌组；已胡后不能摸牌，按「跳过」兜底（弃置改色牌，不摸牌，轮到下家）
           if (isTonghuaCards(group.cards)) {
-            await session.send(`牌组${groupId}全为同花，改色换花色会破坏同花牌组；已胡后不能换一张摸牌，按「跳过」处理（弃置改色牌，不摸牌）`)
-            player.pool = null
-            room.huPlayerPendingChoice = null
-            game.huPendingCard = null
-            if (isGameOver(game)) {
-              await endGame(room, ctx)
-              return
-            }
-            game.currentPlayerIndex = (game.currentPlayerIndex + 1) % PLAYER_COUNT
-            await executeCurrentTurn(room, ctx)
-            return
+            await doSkip(`牌组${groupId}全为同花，改色换花色会破坏同花牌组；已胡后不能换一张摸牌，按「跳过」处理（弃置改色牌，不摸牌）`)
+            return null
           }
           const oldSuit = targetCard.suit
           targetCard.suit = newSuit as Suit
@@ -2776,16 +2928,86 @@ export function apply(ctx: Context, config: Config) {
           const newDrawn = drawOne(game)
           if (!newDrawn) {
             await endGame(room, ctx)
-            return
+            return null
           }
           const idx = player.hand.findIndex(c => c.uid === newDrawn.uid)
           if (idx !== -1) player.hand.splice(idx, 1)
           const newResult = runHuPlayerTurn(game, playerIdx, newDrawn)
           await handleGameResult(room, ctx, newResult)
-          return
-        } else {
-          return '无效选项：已胡后只能输入「2,组id,第几张(0开始),花色序号(0-3)」修改牌组中普通牌的花色（必须换花色；同花牌组按跳过处理），或输入「跳过」弃置改色牌（不摸牌）'
+          return null
         }
+
+        if (optionText === '跳过' || optionText === 'skip' || optionText === '0' || optionText === 'pass') {
+          await doSkip()
+          return
+        }
+
+        // 推荐入口：列出可改色的牌组牌（每行=某张牌改到某新花色；按字母选择）
+        if (/^(?:2|改牌组|牌组|列表)$/i.test(optionText)) {
+          const { candidates, tonghuaGroupIds, totalGroups } = buildHuColorCandidates(player)
+          if (totalGroups === 0) {
+            return '当前没有牌组，无法修改牌组花色；可发送「双龙胡牌选择 跳过」弃置改色牌（不摸牌）'
+          }
+          if (candidates.length === 0) {
+            if (tonghuaGroupIds.length === totalGroups) {
+              await doSkip(`牌组${tonghuaGroupIds.map(id => `#${id}`).join('、')}全为同花，改色换花色会破坏同花牌组；已胡后不能换一张摸牌，按「跳过」处理（弃置改色牌，不摸牌）`)
+              return
+            }
+            return '当前没有可改色的牌组牌（癞子等功能牌不可改色）；可发送「双龙胡牌选择 跳过」弃置改色牌（不摸牌）'
+          }
+          if (candidates.length === 1) {
+            const only = candidates[0]
+            const err = await performGroupColorChange(only.groupId, only.index, only.suit)
+            if (err) return err
+            return
+          }
+          const listed = candidates.slice(0, MAX_OPERATION_CANDIDATES)
+          const lines = listed.map((cand, i) => {
+            const letter = HUICOLOR_LETTERS[i]
+            const base = `牌组#${cand.groupId} 第${cand.index + 1}张 ${formatCandidateCard(cand.card)} → ${cand.cardLabel}`
+            return `${letter}. ${base}（${cand.resultLabel}${cand.improved ? ' ★' : ''}）`
+          })
+          const out = [
+            `已胡自动回合 · 可改色的牌组牌共 ${candidates.length} 种（★=提升牌组类型），请发送「双龙胡牌选择 <字母>」选择：`,
+            ...lines,
+          ]
+          if (candidates.length > listed.length) {
+            out.push(`仅列出前 ${listed.length} 种；其余请发送「双龙胡牌选择 2,组id,第几张(0起始),花色序号」直接指定（花色序号：♠0 ♦1 ♥2 ♣3）`)
+          }
+          if (tonghuaGroupIds.length) {
+            out.push(`（牌组${tonghuaGroupIds.map(id => `#${id}`).join('、')}为同花，改色会破坏同花牌组，不参与；如指定改同花牌组将按跳过处理）`)
+          }
+          out.push('也可发送「双龙胡牌选择 跳过」弃置改色牌（不摸牌）')
+          return out.join('\n')
+        }
+
+        // 字母选择（A..L）
+        const letterIdx = parseHuColorLetter(optionText)
+        if (letterIdx >= 0) {
+          const { candidates } = buildHuColorCandidates(player)
+          const maxPickable = Math.min(candidates.length, MAX_OPERATION_CANDIDATES)
+          if (letterIdx >= maxPickable) {
+            return `字母 ${optionText.toUpperCase()} 超出范围（当前可选择 ${maxPickable} 项）；请发送「双龙胡牌选择 改牌组」查看候选列表`
+          }
+          const chosen = candidates[letterIdx]
+          const err = await performGroupColorChange(chosen.groupId, chosen.index, chosen.suit)
+          if (err) return err
+          return
+        }
+
+        // 兼容旧写法：2,组id,第几张,花色序号
+        if (optionText.startsWith('2,') || optionText.startsWith('2，')) {
+          const parts = optionText.substring(2).split(/[,，]/).map(s => parseInt(s.trim(), 10))
+          if (parts.length !== 3 || parts.some(n => isNaN(n)) || parts[2] < 0 || parts[2] > 3) {
+            return '格式错误，请输入 2,组id,第几张(0开始),花色序号(0-3)'
+          }
+          const [groupId, cardIndex, newSuit] = parts
+          const err = await performGroupColorChange(groupId, cardIndex, newSuit)
+          if (err) return err
+          return
+        }
+
+        return '无效选项：发送「双龙胡牌选择 改牌组」查看可改色的牌组牌列表并按字母选择，或发送「双龙胡牌选择 跳过」弃置改色牌（不摸牌）；旧写法 2,组id,索引,花色 仍可用'
       }
 
       // ================================================================
@@ -2992,38 +3214,14 @@ export function apply(ctx: Context, config: Config) {
       return 'cancelled'
     }
     const parseNums = (s: string) => s.split(/[,，]/).map(x => parseInt(x.trim(), 10))
-
-    await session.send('使用改色牌！请选择操作：\n1.换一张（直接摸一张）\n2.修改手牌（目标须为普通牌且必须换花色；格式：2,手牌uid,花色序号）\n3.修改牌组（目标须为普通牌且必须换花色；格式：3,组id,第几张(0起始,限前4张),花色序号；目标牌组全为同花时自动按「换一张」兜底）\n花色序号：♠0 ♦1 ♥2 ♣3')
-    let raw = await session.prompt(60000)
-    if (!raw || !raw.trim()) return fail('操作超时，已取消，改色牌已放回')
-    raw = raw.trim()
-
-    // 1. 换一张：直接摸一张
-    if (raw === '1') {
-      const moved = drawAndPutInPool(game, playerIdx)
-      if (!moved) {
-        await session.send('牌库已空，对局结束')
-        return 'deckEmpty'
-      }
-      await session.send(`已打出改色牌并摸到 ${formatCardWithSpace(moved)}`)
-      return 'ok'
+    const readInput = async (): Promise<string | null> => {
+      const input = await session.prompt(60000)
+      return input && input.trim() ? input.trim() : null
     }
+    const isCancelText = (s: string) => ['取消', '放弃', 'cancel', 'q'].includes(s.toLowerCase())
 
-    // 2. 修改手牌花色
-    if (raw === '2' || raw.startsWith('2,') || raw.startsWith('2，')) {
-      let parts: number[]
-      if (raw === '2') {
-        await session.send('请输入 手牌uid,花色序号（例：12,0）')
-        const input2 = await session.prompt(60000)
-        if (!input2 || !input2.trim()) return fail('操作超时，已取消，改色牌已放回')
-        parts = parseNums(input2.trim())
-      } else {
-        parts = parseNums(raw.slice(1).replace(/^[,，]/, ''))
-      }
-      if (parts.length !== 2 || parts.some(n => isNaN(n)) || parts[1] < 0 || parts[1] > 3) {
-        return fail('格式错误，应为：2,手牌uid,花色序号(0-3)。改色牌已放回，可重新使用')
-      }
-      const [cardUid, newSuit] = parts
+    /** 执行手牌改色（指定手牌 uid 的花色改为 newSuit） */
+    const applyHandChange = async (cardUid: number, newSuit: number): Promise<FuncHandleStatus> => {
       const targetIdx = player.hand.findIndex(c => c.uid === cardUid)
       if (targetIdx === -1) return fail('找不到该手牌，改色牌已放回')
       const targetCard = player.hand[targetIdx]
@@ -3042,31 +3240,18 @@ export function apply(ctx: Context, config: Config) {
       return 'ok'
     }
 
-    // 3. 修改牌组前4张中的一张花色
-    if (raw === '3' || raw.startsWith('3,') || raw.startsWith('3，')) {
-      let parts: number[]
-      if (raw === '3') {
-        await session.send('请输入 组id,第几张(0起始,限前4张),花色序号（例：1,0,2）')
-        const input3 = await session.prompt(60000)
-        if (!input3 || !input3.trim()) return fail('操作超时，已取消，改色牌已放回')
-        parts = parseNums(input3.trim())
-      } else {
-        parts = parseNums(raw.slice(1).replace(/^[,，]/, ''))
-      }
-      if (parts.length !== 3 || parts.some(n => isNaN(n)) || parts[2] < 0 || parts[2] > 3) {
-        return fail('格式错误，应为：3,组id,第几张(0起始),花色序号(0-3)。改色牌已放回，可重新使用')
-      }
-      const [groupId, cardIndex, newSuit] = parts
+    /** 执行牌组改色（组内第 cardIndex 张花色改为 newSuit；同花牌组按换一张兜底） */
+    const applyGroupChange = async (groupId: number, cardIndex: number, newSuit: number): Promise<FuncHandleStatus> => {
       const group = player.groups.find(g => g.groupId === groupId)
       if (!group) return fail('找不到该牌组，改色牌已放回')
       if (cardIndex < 0 || cardIndex >= Math.min(4, group.cards.length)) {
         return fail('牌索引无效，只能修改牌组前4张，改色牌已放回')
       }
       const targetCard = group.cards[cardIndex]
-      if (targetCard.func !== null) return fail('改色目标只能是普通牌（癞子等功能牌不可改色），改色牌已放回')
+      if (targetCard.func !== null && targetCard.func !== undefined) return fail('改色目标只能是普通牌（癞子等功能牌不可改色），改色牌已放回')
       if (targetCard.suit === undefined) return fail('该牌没有花色，无法改变，改色牌已放回')
       if (newSuit === targetCard.suit) return fail('改色必须换成与原来不同的花色，改色牌已放回')
-      // 牌组全为同花：改色必须换花色会破坏同花牌组，规则兜底为「换一张」（弃置改色牌并摸一张）
+      // 牌组全为同花：改色换花色会破坏同花牌组，规则兜底为「换一张」（弃置改色牌并摸一张）
       if (isTonghuaCards(group.cards)) {
         const moved = drawAndPutInPool(game, playerIdx)
         if (!moved) {
@@ -3096,6 +3281,180 @@ export function apply(ctx: Context, config: Config) {
       await session.send(`改色成功！牌组${groupId}: ${oldGroupStr}（${oldTypeLabel}）→ ${newGroupStr}（${newTypeLabel}）；摸到 ${formatCardWithSpace(moved)}`)
       return 'ok'
     }
+
+    /** 交互式改手牌：列出普通手牌 → 选择新花色 → 执行 */
+    const flowHandChange = async (): Promise<FuncHandleStatus> => {
+      const targets = buildColorHandTargets(player)
+      if (targets.length === 0) return fail('手牌中没有可改色的普通牌（癞子等功能牌不可改色），改色牌已放回')
+      let target: GameCard
+      if (targets.length === 1) {
+        target = targets[0]
+      } else {
+        const lines = targets.map((c, i) => `${i + 1}. ${formatCandidateCard(c)}`)
+        await session.send([
+          `请选择要改色的手牌（回复序号 1-${targets.length}；也可直接发 2,手牌uid,花色序号；回复「取消」放弃）：`,
+          ...lines,
+        ].join('\n'))
+        let picked: GameCard | null = null
+        for (let attempt = 0; attempt < 3 && !picked; attempt++) {
+          if (attempt > 0) await session.send(`无效选择，请回复序号 1-${targets.length}（或回复「取消」放弃；直接发 2,手牌uid,花色序号 也可）`)
+          const input = await readInput()
+          if (input === null) return fail('操作超时，已取消，改色牌已放回')
+          if (isCancelText(input)) return fail('已取消，改色牌已放回')
+          if (/^2[,，]/.test(input)) {
+            const parts = parseNums(input.slice(1).replace(/^[,，]/, ''))
+            if (parts.length !== 2 || parts.some(n => isNaN(n)) || parts[1] < 0 || parts[1] > 3) {
+              return fail('格式错误，应为：2,手牌uid,花色序号(0-3)。改色牌已放回，可重新使用')
+            }
+            return applyHandChange(parts[0], parts[1])
+          }
+          if (/^\d+$/.test(input)) {
+            const idx = parseInt(input, 10)
+            if (idx >= 1 && idx <= targets.length) { picked = targets[idx - 1]; break }
+          }
+        }
+        if (!picked) return fail('连续输入无效，已取消，改色牌已放回')
+        target = picked
+      }
+      // 新花色选择（仅列出与当前不同的3种；数字按选项序号，也支持花色符号）
+      const altSuits = [0, 1, 2, 3].filter(s => s !== target.suit)
+      const suitLines = altSuits.map((s, i) => `${i + 1}. ${formatSuitRank(target.rank, s)}`)
+      await session.send([
+        `将 ${formatCandidateCard(target)} 改为哪个花色（回复序号 1-${altSuits.length}，或回复花色符号 ♠/♦/♥/♣；回复「取消」放弃）：`,
+        ...suitLines,
+      ].join('\n'))
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) await session.send(`无效选择，请回复序号 1-${altSuits.length}（或花色符号 ♠/♦/♥/♣）`)
+        const input = await readInput()
+        if (input === null) return fail('操作超时，已取消，改色牌已放回')
+        if (isCancelText(input)) return fail('已取消，改色牌已放回')
+        let newSuit: number | null = null
+        if (/^\d+$/.test(input)) {
+          const idx = parseInt(input, 10)
+          if (idx >= 1 && idx <= altSuits.length) newSuit = altSuits[idx - 1]
+        } else {
+          const sym = parseSuitSymbolInput(input)
+          if (sym !== null && sym !== target.suit) newSuit = sym
+        }
+        if (newSuit !== null) return applyHandChange(target.uid, newSuit)
+      }
+      return fail('连续输入无效，已取消，改色牌已放回')
+    }
+
+    /** 交互式改牌组：列出可改色的牌组牌 → 列出新花色与改后牌型（★=提升）→ 执行 */
+    const flowGroupChange = async (): Promise<FuncHandleStatus> => {
+      const { choices, tonghuaGroupIds, totalGroups } = buildColorGroupChoices(player)
+      if (totalGroups === 0) return fail('当前没有牌组，无法修改牌组花色，改色牌已放回')
+      if (choices.length === 0) {
+        // 所有牌组都是同花：改色会破坏同花，按「换一张」兜底
+        if (tonghuaGroupIds.length === totalGroups) {
+          const moved = drawAndPutInPool(game, playerIdx)
+          if (!moved) {
+            await session.send('改色牌已打出，牌库已空，对局结束')
+            return 'deckEmpty'
+          }
+          await session.send(`牌组${tonghuaGroupIds.map(id => `#${id}`).join('、')}全为同花，改色换花色会破坏同花牌组，已按「换一张」兜底：打出改色牌并摸到 ${formatCardWithSpace(moved)}`)
+          return 'ok'
+        }
+        return fail('当前没有可改色的牌组牌（癞子等功能牌不可改色），改色牌已放回')
+      }
+      const tonghuaNote = tonghuaGroupIds.length
+        ? `\n（牌组${tonghuaGroupIds.map(id => `#${id}`).join('、')}为同花，改色会破坏同花牌组，不参与选择）`
+        : ''
+      let chosen: ColorGroupCardChoice
+      if (choices.length === 1) {
+        chosen = choices[0]
+      } else {
+        const lines = choices.map((ch, i) => `${i + 1}. ${formatColorGroupCardChoice(ch)}`)
+        await session.send([
+          `请选择要改色的牌组牌（回复序号 1-${choices.length}；也可直接发 3,组id,第几张(0起始),花色序号；回复「取消」放弃）：`,
+          ...lines,
+        ].join('\n') + tonghuaNote)
+        let picked: ColorGroupCardChoice | null = null
+        for (let attempt = 0; attempt < 3 && !picked; attempt++) {
+          if (attempt > 0) await session.send(`无效选择，请回复序号 1-${choices.length}（或回复「取消」放弃；直接发 3,组id,第几张,花色序号 也可）`)
+          const input = await readInput()
+          if (input === null) return fail('操作超时，已取消，改色牌已放回')
+          if (isCancelText(input)) return fail('已取消，改色牌已放回')
+          if (/^3[,，]/.test(input)) {
+            const parts = parseNums(input.slice(1).replace(/^[,，]/, ''))
+            if (parts.length !== 3 || parts.some(n => isNaN(n)) || parts[2] < 0 || parts[2] > 3) {
+              return fail('格式错误，应为：3,组id,第几张(0起始),花色序号(0-3)。改色牌已放回，可重新使用')
+            }
+            return applyGroupChange(parts[0], parts[1], parts[2])
+          }
+          if (/^\d+$/.test(input)) {
+            const idx = parseInt(input, 10)
+            if (idx >= 1 && idx <= choices.length) { picked = choices[idx - 1]; break }
+          }
+        }
+        if (!picked) return fail('连续输入无效，已取消，改色牌已放回')
+        chosen = picked
+      }
+      const suitOptions = chosen.suitOptions
+      const suitLines = suitOptions.map((opt, i) => `${i + 1}. ${opt.cardLabel} → ${opt.resultLabel}${opt.improved ? ' ★' : ''}`)
+      await session.send([
+        `将 ${formatColorGroupCardChoice(chosen)} 改为哪个花色（回复序号 1-${suitOptions.length}，或回复花色符号 ♠/♦/♥/♣；★=提升牌组类型；回复「取消」放弃）：`,
+        ...suitLines,
+      ].join('\n'))
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt > 0) await session.send(`无效选择，请回复序号 1-${suitOptions.length}（或花色符号 ♠/♦/♥/♣）`)
+        const input = await readInput()
+        if (input === null) return fail('操作超时，已取消，改色牌已放回')
+        if (isCancelText(input)) return fail('已取消，改色牌已放回')
+        let newSuit: number | null = null
+        if (/^\d+$/.test(input)) {
+          const idx = parseInt(input, 10)
+          if (idx >= 1 && idx <= suitOptions.length) newSuit = suitOptions[idx - 1].suit
+        } else {
+          const sym = parseSuitSymbolInput(input)
+          if (sym !== null && suitOptions.some(o => o.suit === sym)) newSuit = sym
+        }
+        if (newSuit !== null) return applyGroupChange(chosen.groupId, chosen.index, newSuit)
+      }
+      return fail('连续输入无效，已取消，改色牌已放回')
+    }
+
+    await session.send('使用改色牌！请选择操作（直接回复序号或文字）：\n1. 换一张（直接摸一张）\n2. 改手牌花色（列出可选牌与花色，回复序号即可）\n3. 改牌组花色（列出牌组牌与改后牌型，回复序号即可）\n也可直接发送：2,手牌uid,花色序号 或 3,组id,第几张(0起始，前4张),花色序号（花色序号：♠0 ♦1 ♥2 ♣3）')
+    const rawInput = await readInput()
+    if (rawInput === null) return fail('操作超时，已取消，改色牌已放回')
+    const raw = rawInput
+
+    // 1. 换一张：直接摸一张
+    if (raw === '1' || raw === '换一张' || raw === '换') {
+      const moved = drawAndPutInPool(game, playerIdx)
+      if (!moved) {
+        await session.send('牌库已空，对局结束')
+        return 'deckEmpty'
+      }
+      await session.send(`已打出改色牌并摸到 ${formatCardWithSpace(moved)}`)
+      return 'ok'
+    }
+
+    // 2. 修改手牌花色
+    if (raw === '2' || raw === '改手牌' || raw === '手牌') {
+      return flowHandChange()
+    }
+    if (raw.startsWith('2,') || raw.startsWith('2，')) {
+      const parts = parseNums(raw.slice(1).replace(/^[,，]/, ''))
+      if (parts.length !== 2 || parts.some(n => isNaN(n)) || parts[1] < 0 || parts[1] > 3) {
+        return fail('格式错误，应为：2,手牌uid,花色序号(0-3)。改色牌已放回，可重新使用')
+      }
+      return applyHandChange(parts[0], parts[1])
+    }
+
+    // 3. 修改牌组前4张中的一张花色
+    if (raw === '3' || raw === '改牌组' || raw === '牌组') {
+      return flowGroupChange()
+    }
+    if (raw.startsWith('3,') || raw.startsWith('3，')) {
+      const parts = parseNums(raw.slice(1).replace(/^[,，]/, ''))
+      if (parts.length !== 3 || parts.some(n => isNaN(n)) || parts[2] < 0 || parts[2] > 3) {
+        return fail('格式错误，应为：3,组id,第几张(0起始),花色序号(0-3)。改色牌已放回，可重新使用')
+      }
+      return applyGroupChange(parts[0], parts[1], parts[2])
+    }
+    if (isCancelText(raw)) return fail('已取消，改色牌已放回')
 
     return fail('无效选择，操作取消，改色牌已放回')
   }
@@ -3540,7 +3899,7 @@ export function apply(ctx: Context, config: Config) {
         type: 'changeColor',
         changeCard: result.card,
       }
-      const prompt = `使用改色牌！（已胡后不可改手牌、不可换一张）请选择操作：\n2.修改牌组（格式：2,组id,第几张(0开始),花色序号(0-3)；目标须为普通牌且必须换花色，改后摸一张牌；同花牌组按跳过处理）\n跳过（输入：跳过，弃置改色牌且不摸牌）\n使用"双龙胡牌选择 <选项>"`
+      const prompt = `使用改色牌！（已胡后不可改手牌、不可换一张）\n· 发送「双龙胡牌选择 改牌组」查看可改色的牌组牌候选，再发送「双龙胡牌选择 A/B/C...」选择（★=提升牌组类型）\n· 发送「双龙胡牌选择 跳过」弃置改色牌且不摸牌\n（旧写法：双龙胡牌选择 2,组id,第几张,花色序号；同花牌组按跳过处理）`
       const img = await renderTableViewImage(ctx, config, room, playerIdx, { prompt, showOps: true })
       if (img) {
         safeSendPrivateMessage(playerUid, img, ctx)

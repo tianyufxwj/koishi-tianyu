@@ -539,6 +539,13 @@ const APP_CSS = `
   .bar-sep { width: 1px; height: 14px; background: rgba(255,255,255,.32); }
   .fan-stat { display: inline-flex; align-items: baseline; gap: 2px; font-size: 13px; font-weight: 800; color: rgba(255,255,255,.94); text-shadow: 0 1px 2px rgba(0,0,0,.7); white-space: nowrap; }
   .fan-stat b { font-size: 15px; color: #fff; }
+  /* 底部状态栏 · 叠花等级小标（每次渲染按本家实时 flowerLevel 生成） */
+  .flower-stat { display: inline-flex; align-items: center; gap: 3px; white-space: nowrap; }
+  .flower-stat .fl-label { font-size: 12px; font-weight: 800; color: rgba(255,255,255,.92); text-shadow: 0 1px 2px rgba(0,0,0,.7); letter-spacing: 1px; }
+  .fl-suit { display: inline-flex; align-items: center; gap: 1px; font-size: 12px; font-weight: 800; color: #eef4ff; padding: 0 4px; line-height: 16px; border-radius: 4px; background: rgba(255,255,255,.1); text-shadow: 0 1px 2px rgba(0,0,0,.7); }
+  .fl-suit.red { color: #ffb3ac; }
+  .fl-suit b { font-size: 13px; font-weight: 900; margin-left: 1px; color: #fff; }
+  .fl-suit.red b { color: #ffd6d0; }
 
   .multi-tag { position: absolute; top: -22px; right: 0; font-size: 10px; font-weight: 900; color: #fff; padding: 1px 9px; border-radius: 4px; white-space: nowrap;
     background: linear-gradient(180deg, #ff8a3c 0%, #e04f14 100%); border: 1px solid #ffcf9e; box-shadow: 0 2px 6px rgba(0,0,0,.4); letter-spacing: 1px; }
@@ -737,6 +744,8 @@ ${APP_CSS}
       <span class="bar-multi"><span class="gem"></span>×${self.huCount}</span>
       <span class="bar-sep"></span>
       <span class="fan-stat">番型数：<b>${model.ting.fanCount}</b></span>
+      <span class="bar-sep"></span>
+      <span class="flower-stat"><span class="fl-label">叠花</span>${(model.selfFlowers?.suits || []).map(s => `<span class="fl-suit${s.red ? ' red' : ''}">${esc(s.symbol)}<b>${s.count}</b></span>`).join('')}</span>
     </div>
     ${chanceHtml}
   </div>
