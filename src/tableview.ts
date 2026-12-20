@@ -258,7 +258,7 @@ function renderCard(card: TableCardView, size: string, opts: { uid?: boolean } =
 /** 牌组面板：上方标签（同花组橙红高亮），下方小牌面 */
 function renderGroupBlock(g: TableGroupView, opts: { right?: boolean } = {}): string {
   const tonghua = g.isTonghua || g.typeLabel.includes('同花')
-  const label = `${g.typeLabel}x${g.total}`
+  const label = `#${g.groupId} ${g.typeLabel}x${g.total}`
   // 真实对局牌组面板最多展示 4 张牌面，暗杠在牌面右下角标橙色「暗」角标
   const shown = g.cards.slice(0, 4)
   const cards = shown.map(c => renderCard(c, 'xs')).join('')

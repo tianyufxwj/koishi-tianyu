@@ -564,6 +564,66 @@ function buildAnGangCandidates(player: ShuangLongPlayer): OperationCandidate[] {
   return sortOperationCandidates(list)
 }
 
+/** 补杠候选：确定牌组 + 用来补杠的牌（摸牌区优先，其次手牌；仅普通牌或癞子） */
+interface AddGangCandidate {
+  groupId: number
+  card: GameCard
+  fromPool: boolean
+  /** 当前牌组描述，如 同花刻x4 */
+  currentLabel: string
+  /** 补杠后牌组描述，如 同花刻x5 */
+  resultLabel: string
+}
+
+function buildAddGangCandidates(player: ShuangLongPlayer): AddGangCandidate[] {
+  const list: AddGangCandidate[] = []
+  const sources: Array<{ card: GameCard; fromPool: boolean }> = []
+  if (player.pool) sources.push({ card: player.pool, fromPool: true })
+  for (const c of [...player.hand].sort((a, b) => a.uid - b.uid)) {
+    sources.push({ card: c, fromPool: false })
+  }
+  const groups = [...player.groups].sort((a, b) => a.groupId - b.groupId)
+  for (const g of groups) {
+    if (g.cards.length >= 10) continue
+    const currentLabel = `${GROUP_TYPE_MAP[g.type] || g.type}x${g.cards.length}`
+    for (const { card, fromPool } of sources) {
+      if (card.func !== null && card.func !== 'lai') continue
+      const test = [...g.cards, card]
+      if (!(isKeziCards(test) || isShunziCards(test) || isTonghuaCards(test))) continue
+      const { typeLabel } = classifyCandidateType(test)
+      list.push({
+        groupId: g.groupId,
+        card,
+        fromPool,
+        currentLabel,
+        resultLabel: `${typeLabel}x${test.length}`,
+      })
+    }
+  }
+  // 摸牌区牌优先，其次按牌组id、牌uid排序
+  list.sort((a, b) => {
+    if (a.fromPool !== b.fromPool) return a.fromPool ? -1 : 1
+    if (a.groupId !== b.groupId) return a.groupId - b.groupId
+    return a.card.uid - b.card.uid
+  })
+  return list
+}
+
+function formatAddGangCandidates(candidates: AddGangCandidate[]): string {
+  const listed = candidates.slice(0, MAX_OPERATION_CANDIDATES)
+  const lines = [`当前共有 ${candidates.length} 种补杠选择，请发送「双龙补杠 <序号>」选择：`]
+  listed.forEach((cand, i) => {
+    const from = cand.fromPool ? '摸牌区' : '手牌'
+    lines.push(`${i + 1}. 牌组#${cand.groupId}（${cand.currentLabel}）+ ${from} ${formatCandidateCard(cand.card)} → ${cand.resultLabel}`)
+  })
+  if (candidates.length > listed.length) {
+    lines.push(`仅列出前 ${listed.length} 种；其余请发送「双龙补杠 <组id> <手牌uid>」直接指定（组id见牌桌牌组#，手牌uid见「双龙手牌」）`)
+  } else {
+    lines.push('也可发送「双龙补杠 <组id> <手牌uid>」直接指定（组id见牌桌牌组#，手牌uid见「双龙手牌」）')
+  }
+  return lines.join('\n')
+}
+
 /** 单张候选牌展示：♠7[12] */
 function formatCandidateCard(c: GameCard): string {
   return `${formatCardShort(c)}[${c.uid}]`
@@ -913,9 +973,10 @@ function getPlayerOperations(room: Room, playerIdx: number): string {
     if ((player.pool && player.pool.func !== null) || hand.some(c => c.func !== null)) {
       ops.push('功能牌（用「双龙出牌」使用）')
     }
-    const quickNote = ops.includes('暗杠')
-      ? '\n（快捷指令：双龙暗杠，无参数自动执行，多选时按提示序号）'
-      : ''
+    const quickNotes: string[] = []
+    if (ops.includes('暗杠')) quickNotes.push('（快捷指令：双龙暗杠，无参数自动执行，多选时按提示序号）')
+    if (ops.includes('补杠')) quickNotes.push('（快捷指令：双龙补杠，无参数自动执行，多选时按提示序号）')
+    const quickNote = quickNotes.length ? `\n${quickNotes.join('\n')}` : ''
     return `可用操作：\n${ops.join('\n')}${quickNote}\n${describeTingPai(game, playerIdx)}`
   }
 
@@ -1823,7 +1884,7 @@ export function apply(ctx: Context, config: Config) {
   双龙碰 [手牌uids] [源uid] - 碰牌（响应时使用）。无参数自动执行唯一组合；多选时发送 双龙碰 <序号>；也可用 双龙碰 201,202 [203]
   双龙明杠 [手牌uids] [源uid] - 明杠（响应时使用），3张手牌。无参数自动执行唯一组合；多选时发送 双龙明杠 <序号>；也可用 双龙明杠 301,302,303 [304]
   双龙暗杠 [手牌uids] - 暗杠（自己回合内），4张手牌。无参数自动执行唯一组合；多选时发送 双龙暗杠 <序号>；也可用 双龙暗杠 401,402,403,404
-  双龙补杠 <组id> <手牌uid> - 补杠。例：双龙补杠 1 501
+  双龙补杠 [组id或序号] [手牌uid] - 补杠（自己回合内）。无参数自动执行唯一选择，多选时发送 双龙补杠 <序号>；也可用 双龙补杠 1 501（组id 手牌uid），省略手牌uid则用摸牌区牌
   双龙胡             - 胡牌（响应别人打出或确认自摸）。例：双龙胡
   双龙过             - 放弃当前操作（响应或放弃胡牌）。例：双龙过
   双龙推荐            - 查看当前推演结果（推荐大番；图片模式发牌型推荐图）
@@ -1844,8 +1905,9 @@ export function apply(ctx: Context, config: Config) {
   · 所有需要指定牌uid的操作，请先使用 双龙手牌 获取对应牌的uid。
   · 别人打出的牌uid会在群聊中显示，请从提示中获取（例如 "打出[123]"）。
   · 手牌uids 若有多个，用英文逗号分隔，不含空格。
-  · 吃/碰/明杠/暗杠支持无参数自动选择：只有一种组合时直接执行；有多种时按提示发送「指令 序号」（如 双龙暗杠 1）选择。
+  · 吃/碰/明杠/暗杠/补杠支持无参数自动选择：只有一种组合时直接执行；有多种时按提示发送「指令 序号」（如 双龙暗杠 1、双龙补杠 1）选择。
   · 也可继续用 手牌uids 写法直接指定；源uid可省略，默认取最近打出的牌。
+  · 牌桌图片中每个牌组标题前的 #数字 即牌组id（如 #1 同花顺x6），手牌/摸牌区牌面左上角小字为牌uid。
   · 单人模式：无需开房，直接"双龙开始 单人"即可自动建房开局，默认无改色，可追加 改色/无改色 指定颜色（例："双龙开始 单人 改色"；也可沿用先开房再开始的旧流程）；其余三家由AI代玩（AI不胡、不补杠、响应默认过）。此模式不计入排行榜分数。
   · 单人高级模式：直接"双龙开始 单人高级"即可（默认无改色，可追加 改色/无改色，如"双龙开始 单人高级 改色"），AI 会尽力组牌胡牌（吃碰杠、机会牌选最优候选、向听最优弃牌）；不计分、不入排行榜；起胡倍率与普通模式一致（改色房按改色门槛、无改色房按无改色门槛），仅全局首次胡牌须凑够番型倍率。
   · 起胡门槛：仅整局首次胡牌须达到场次起胡倍率；首次胡牌出现后，后续任何胡牌不再校验倍率门槛。
@@ -2298,8 +2360,8 @@ export function apply(ctx: Context, config: Config) {
       return
     })
 
-  ctx.command('双龙补杠 <组id:number> [手牌uid:number]', '补杠（私聊），不指定手牌uid则使用摸牌区牌')
-    .action(async ({ session }, groupId, handUid) => {
+  ctx.command('双龙补杠 [组id或序号] [手牌uid]', '补杠（私聊）：无参数自动选择，多选时按提示序号')
+    .action(async ({ session }, targetRaw, handUidRaw) => {
       if (!session) return '无法获取会话信息'
       if (session.guildId) return '请私聊使用此指令'
       if (!session.userId) return '无法获取用户信息'
@@ -2311,19 +2373,52 @@ export function apply(ctx: Context, config: Config) {
       if (playerIdx === -1) return '您不在房间中'
       if (game.currentPlayerIndex !== playerIdx) return '当前不是您的回合'
       if (game.waitingOperateUids !== null) return '当前正在等待操作响应'
-      const pg = game.players[playerIdx]
-      if (pg.isHu) return '您已胡牌，当前为自动摸打回合，不能补杠'
+      const opPlayer = game.players[playerIdx]
+      if (opPlayer.isHu) return '您已胡牌，当前为自动摸打回合，不能补杠'
       if (room.pendingHuConfirmUid === session.userId) return '当前有待确认的胡牌，请先使用「双龙胡」或「双龙过」'
       if (room.huPlayerPendingChoice && room.huPlayerPendingChoice.playerUid === session.userId) return '请先使用「双龙胡牌选择」完成当前选择'
 
-      // 如果未提供手牌uid，尝试使用摸牌区牌
-      if (handUid === undefined) {
-        const player = game.players[playerIdx]
-        if (!player.pool) return '摸牌区没有牌，无法补杠'
-        handUid = player.pool.uid
+      const targetStr = targetRaw === undefined ? '' : String(targetRaw).trim()
+      const handStr = handUidRaw === undefined ? '' : String(handUidRaw).trim()
+      let groupId: number
+      let handUid: number
+
+      if (!targetStr) {
+        const candidates = buildAddGangCandidates(opPlayer)
+        if (candidates.length === 0) {
+          return '当前没有可补杠的组合（需已有牌组，且摸牌区或手牌中有普通牌/癞子可追加成刻子、顺子或同花）'
+        }
+        if (candidates.length > 1) return formatAddGangCandidates(candidates)
+        groupId = candidates[0].groupId
+        handUid = candidates[0].card.uid
+      } else if (!handStr && /^\d+$/.test(targetStr)) {
+        const n = parseInt(targetStr, 10)
+        const candidates = buildAddGangCandidates(opPlayer)
+        const maxPickable = Math.min(candidates.length, MAX_OPERATION_CANDIDATES)
+        if (n >= 1 && n <= maxPickable) {
+          const picked = candidates[n - 1]
+          groupId = picked.groupId
+          handUid = picked.card.uid
+        } else if (opPlayer.groups.some(g => g.groupId === n)) {
+          // 兼容旧写法：单个数字视为组id，使用摸牌区牌
+          if (!opPlayer.pool) {
+            return '摸牌区没有牌，无法补杠；请发送「双龙补杠」查看候选，或发送「双龙补杠 <组id> <手牌uid>」指定手牌'
+          }
+          groupId = n
+          handUid = opPlayer.pool.uid
+        } else {
+          const scope = candidates.length > maxPickable
+            ? `已列出前 ${maxPickable} 种，共 ${candidates.length} 种`
+            : (candidates.length > 0 ? `当前共 ${candidates.length} 种` : '当前没有可补杠的组合')
+          return `序号 ${n} 超出范围（${scope}）；请发送「双龙补杠」查看候选`
+        }
+      } else if (/^\d+$/.test(targetStr) && /^\d+$/.test(handStr)) {
+        groupId = parseInt(targetStr, 10)
+        handUid = parseInt(handStr, 10)
+      } else {
+        return '参数格式错误：请发送「双龙补杠」（自动/列出候选）、「双龙补杠 <序号>」或「双龙补杠 <组id> <手牌uid>」'
       }
 
-      const opPlayer = game.players[playerIdx]
       const targetGroup = opPlayer.groups.find(g => g.groupId === groupId)
       if (!targetGroup) return '找不到该牌组'
       if (targetGroup.cards.length >= 10) return '牌组已达上限10张，不能补杠'
@@ -3072,18 +3167,29 @@ export function apply(ctx: Context, config: Config) {
 
     // 3. 癞子补杠
     if (choice === 3) {
+      const validGroups = player.groups.filter(g => g.cards.length < 10 && (
+        isKeziCards([...g.cards, removedCard]) || isShunziCards([...g.cards, removedCard]) || isTonghuaCards([...g.cards, removedCard])
+      ))
       let input3: string | null = null
       if (raw === '3') {
-        await session.send('请输入要补杠的牌组id')
-        input3 = await session.prompt(60000)
+        if (validGroups.length === 0) return fail('没有可补杠的牌组（癞子追加后须仍为刻子/顺子/同花），癞子已放回')
+        if (validGroups.length === 1) {
+          input3 = String(validGroups[0].groupId)
+        } else {
+          const lines = validGroups.map((g, i) => `${i + 1}. 牌组#${g.groupId}（${GROUP_TYPE_MAP[g.type] || g.type}x${g.cards.length}）`)
+          await session.send(`可补杠的牌组：\n${lines.join('\n')}\n请输入牌组id（或序号）`)
+          input3 = await session.prompt(60000)
+        }
       } else if (raw.startsWith('3,') || raw.startsWith('3，')) {
         input3 = raw.slice(1).replace(/^[,，]/, '')
       }
       if (!input3 || !input3.trim()) return fail('操作超时或格式错误，已取消，癞子已放回')
-      const groupId = parseInt(input3.trim(), 10)
-      if (isNaN(groupId)) return fail('请输入数字组id，操作取消，癞子已放回')
-      const group = player.groups.find(g => g.groupId === groupId)
+      const input3Num = parseInt(input3.trim(), 10)
+      if (isNaN(input3Num)) return fail('请输入数字组id，操作取消，癞子已放回')
+      let group = player.groups.find(g => g.groupId === input3Num)
+      if (!group && input3Num >= 1 && input3Num <= validGroups.length) group = validGroups[input3Num - 1]
       if (!group) return fail('找不到该牌组，癞子已放回')
+      const groupId = group.groupId
       if (group.cards.length >= 10) return fail('牌组已达上限10张，癞子已放回')
       const test = [...group.cards, removedCard]
       if (!(isKeziCards(test) || isShunziCards(test) || isTonghuaCards(test))) {

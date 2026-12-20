@@ -1,7 +1,7 @@
 {
   "name": "koishi-plugin-xxsl-1",
   "description": "双龙牌（欢乐斗地主双龙牌简化版）——四人/单人在线对战、番型计算、大番推演、牌局图片模式与大番特效卡",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "main": "lib/index.js",
   "typings": "lib/index.d.ts",
   "files": [
