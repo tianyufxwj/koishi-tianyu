@@ -43,6 +43,7 @@ export interface PluginConfig {
   shopDailyLimit: number          // 店铺每张卡每日全服限购次数（默认5）
   ranking1DisplayCount: number    // WWC排名1 显示前N名（默认20）
   ranking2DisplayCount: number    // WWC排名2 显示前N名（默认20）
+  allowSharedQQBind: boolean      // 允许不同平台用户ID绑定同一QQ号（默认true）
 }
 
 export const Config = Schema.object({
@@ -173,6 +174,9 @@ eventExchangePrice7: Schema.number()
     .default(20)
     .min(1)
     .max(100),
+  allowSharedQQBind: Schema.boolean()
+    .description('允许不同平台用户ID（非QQ号）绑定同一个QQ号（默认允许）。关闭后同一QQ号只能由一个用户绑定')
+    .default(true),
 }) satisfies Schema<PluginConfig>
 
 declare module 'koishi' {
@@ -2777,9 +2781,23 @@ async function _do_help(ctx: Context, session: Session) {
     session.text("command.wwc.help.eventExchange") + "\n" +
     session.text("command.wwc.help.disturbDraw") + "\n" +
     session.text("command.wwc.help.disturbExchange") + "\n" +
+    session.text("command.wwc.help.bindNickname") + "\n" +
     session.text("command.wwc.help.tip");
   await session.send(build_msg(session, helpMsg));
 }
+
+// 「WWC绑定昵称」找回账号时需要迁移的游戏数据表（均以统一QQ为键）
+const RECOVER_MIGRATE_TABLES = [
+  'gacha_user',
+  'gacha_user_card',
+  'gacha_user_draw_count',
+  'gacha_user_sign',
+  'gacha_user_exchange',
+  'gacha_shop_exchange',
+  'gacha_user_event_draw',
+  'gacha_user_event_pity',
+  'gacha_user_disturb_draw',
+] as const
 
 // 插件入口
 // 插件入口：完整修复 session 问题 + 补全建表逻辑
@@ -3272,25 +3290,30 @@ ctx.command('WWC驳回 <QQ:string>', '驳回昵称申请，显示QQ或原昵称'
     const platform = session.platform;
 
     // 如果当前ID已是纯数字，说明是OneBot平台，无需绑定
+    // 注意：不能 return session.send(...)，qq-crack 的 send 返回消息ID数组，
+    // 会被 Koishi 当成指令返回值再次发送，导致群里偶发弹出 ROBOT1.0_xxx!!
     if (/^\d+$/.test(userId)) {
-      return session.send('你的ID已经是QQ号，无需绑定。');
+      await session.send('你的ID已经是QQ号，无需绑定。');
+      return;
     }
 
     // 校验输入的QQ号是否合法（纯数字）
     if (!/^\d+$/.test(qq)) {
-      return session.send('请输入正确的QQ号（纯数字）。');
+      await session.send('请输入正确的QQ号（纯数字）。');
+      return;
     }
 
     // 1. 检查目标QQ是否已被其他用户绑定（忽略平台）
-    const existingQQ = await ctx.database.get('user_platform_map', {
-      qq: qq
-    });
-    if (existingQQ.length > 0) {
-      // 如果绑定的用户不是当前用户，则驳回
-      if (existingQQ[0].platform_user_id !== userId) {
-        return session.send(`❌ 该QQ号 ${qq} 已被其他用户绑定，无法重复绑定。`);
+    // 默认允许不同平台用户ID（如官方Bot的openid）绑定同一QQ号，共享游戏数据；
+    // 仅当配置项 allowSharedQQBind 关闭时才拦截重复绑定。
+    if (config.allowSharedQQBind === false) {
+      const existingQQ = await ctx.database.get('user_platform_map', {
+        qq: qq
+      });
+      if (existingQQ.length > 0 && existingQQ[0].platform_user_id !== userId) {
+        await session.send(`❌ 该QQ号 ${qq} 已被其他用户绑定，无法重复绑定。`);
+        return;
       }
-      // 如果是当前用户自己绑定的，允许继续（更新操作）
     }
 
     // 2. 检查当前用户是否已有绑定记录（同一platform和platform_user_id）
@@ -3305,7 +3328,8 @@ ctx.command('WWC驳回 <QQ:string>', '驳回昵称申请，显示QQ或原昵称'
         platform_user_id: userId,
         qq
       }]);
-      return session.send(`✅ 已更新绑定QQ号：${qq}`);
+      await session.send(`✅ 已更新绑定QQ号：${qq}`);
+      return;
     }
 
     // 3. 新增绑定
@@ -3317,13 +3341,97 @@ ctx.command('WWC驳回 <QQ:string>', '驳回昵称申请，显示QQ或原昵称'
     session.send(`✅ 绑定成功！以后将使用QQ号 ${qq} 进行游戏。`);
   });
 
+  // 通过昵称找回未绑定QQ的账号：将当前用户ID与旧用户ID一起映射到新QQ号
+  ctx.command('WWC绑定昵称 <昵称:text>', '通过WWC昵称找回未绑定QQ的账号')
+    .alias('wwc绑定昵称')
+    .action(async (argv, nicknameArg) => {
+      const session = argv.session;
+      if (!session) return;
+
+      const currentUserId = session.userId;
+      const platform = session.platform;
+      const nickname = String(nicknameArg ?? '').trim();
+
+      if (!nickname) {
+        await session.send('❌ 请输入要找回的WWC昵称，例如：WWC绑定昵称 风之旅行者');
+        return;
+      }
+      // 当前用户ID必须是非QQ号（官方Bot的openid等）；已是QQ号请直接用 WWC绑定QQ
+      if (/^\d+$/.test(currentUserId)) {
+        await session.send('❌ 当前用户ID已是QQ号，无需使用本指令；请直接使用「WWC绑定QQ <QQ号>」。');
+        return;
+      }
+
+      // 1. 在 WWC 用户表中按昵称查找
+      const matchedUsers = await ctx.database.get('gacha_user', { nickname });
+      if (!matchedUsers.length) {
+        await session.send(`❌ 未找到昵称【${nickname}】对应的WWC用户。`);
+        return;
+      }
+
+      // 2. 筛出「用户ID不是QQ号，且从未绑定过QQ」的账号
+      const candidates: string[] = [];
+      for (const u of matchedUsers) {
+        const oldUserId = u.qq;
+        if (/^\d+$/.test(oldUserId)) continue;
+        const bound = await ctx.database.get('user_platform_map', { platform_user_id: oldUserId });
+        if (bound.length) continue;
+        if (!candidates.includes(oldUserId)) candidates.push(oldUserId);
+      }
+      if (!candidates.length) {
+        await session.send(`❌ 昵称【${nickname}】对应的账号已是QQ号或已绑定过QQ，无需找回。`);
+        return;
+      }
+      if (candidates.length > 1) {
+        const preview = candidates.slice(0, 5).map(id => `${id.slice(0, 8)}…`).join('、');
+        await session.send(`❌ 昵称【${nickname}】匹配到 ${candidates.length} 个未绑定QQ的账号（${preview}），无法唯一确定，请联系管理员。`);
+        return;
+      }
+      const oldUserId = candidates[0];
+
+      // 3. 提示输入QQ号，等待同一用户下一条消息
+      await session.send(`✅ 已找到昵称【${nickname}】对应的未绑定账号。\n请在 60 秒内发送要绑定到的QQ号（纯数字，该QQ号下不能有已存在的WWC数据）：`);
+      const input = await session.prompt(60000);
+      const qq = typeof input === 'string' ? input.trim() : '';
+      if (!/^\d+$/.test(qq)) {
+        await session.send('❌ 未收到有效的QQ号（需为纯数字），绑定已取消。');
+        return;
+      }
+
+      // 4. 预检：目标QQ不能已有任何WWC游戏数据，防止迁移时覆盖或混入旧数据
+      for (const table of RECOVER_MIGRATE_TABLES) {
+        const conflict = await ctx.database.get(table, { qq });
+        if (conflict.length) {
+          await session.send(`❌ QQ号 ${qq} 在 ${table} 中已有WWC数据，为避免数据覆盖，绑定已取消。请换一个QQ号或联系管理员处理。`);
+          return;
+        }
+      }
+
+      // 5. 事务内迁移旧用户ID名下全部游戏数据，并将当前用户ID与旧用户ID一并映射到该QQ号
+      let migratedTables = 0;
+      let migratedRows = 0;
+      await ctx.database.transact(async (db) => {
+        for (const table of RECOVER_MIGRATE_TABLES) {
+          const rows = await db.get(table, { qq: oldUserId });
+          if (!rows.length) continue;
+          await db.set(table, { qq: oldUserId }, { qq });
+          migratedTables++;
+          migratedRows += rows.length;
+        }
+        const idSet = new Set([currentUserId, oldUserId]);
+        await db.upsert('user_platform_map', Array.from(idSet, id => ({ platform, platform_user_id: id, qq })));
+      });
+      ctx.logger.info(`[WWC绑定昵称] ${currentUserId} 凭昵称 ${nickname} 找回账号 ${oldUserId}，迁移 ${migratedTables} 张表共 ${migratedRows} 行到QQ ${qq}，并写入用户ID映射`);
+      await session.send(`✅ 找回成功！已将昵称【${nickname}】的账号数据（${migratedTables} 张表、${migratedRows} 条记录）迁移到QQ号 ${qq}，并将当前用户ID与原用户ID一并映射到该QQ号。`);
+    });
+
   // ======== 全局中间件（保留，用于开关校验，补全完整逻辑）=======
   ctx.middleware(async (session, next) => {
     const raw = session.content?.trim() || '';
     if (!raw.startsWith('WWC')) return next();
     // 跳过开关指令的校验，允许主人随时操作开关
-    // 跳过绑定指令（允许用户执行绑定）
-  if (raw.startsWith('WWC绑定QQ')) return next();
+    // 跳过绑定指令（允许用户执行绑定，含大小写别名）
+    if (/^wwc绑定(qq|昵称)/i.test(raw)) return next();
 
   const userId = session.userId;
 
@@ -3347,7 +3455,7 @@ ctx.command('WWC驳回 <QQ:string>', '驳回昵称申请，显示QQ或原昵称'
   if (!unifiedQQ) {
     // 未绑定，发送提示并阻止执行
     await session.send(
-      '检测到你尚未绑定QQ号，请私聊发送：\nWWC绑定QQ 你的QQ号'
+      '检测到你尚未绑定QQ号，请私聊发送：\nWWC绑定QQ 你的QQ号\n若需找回旧昵称账号，可发送：WWC绑定昵称 你的昵称'
     );
     return; // 不调用 next，拦截该消息
   }
