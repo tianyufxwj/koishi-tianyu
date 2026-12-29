@@ -1041,23 +1041,38 @@ async function _do_register(ctx: Context, session: Session, nickname: string, ma
     await ctx.database.upsert('gacha_user', [{ qq, nickname, status: 0, protect: exist[0].protect }])
     await session.send(build_msg(session, session.text('tip.register.modify')))
   }
-  let targetId = masterQQ; // 默认使用 QQ 号
-if (session.platform !== 'onebot') {
-  // 从映射表查该平台下主人的 OpenID
-  const record = await ctx.database.get('user_platform_map', {
-    qq: masterQQ,
-    platform: session.platform
-  });
-  if (record.length) {
-    targetId = record[0].platform_user_id;
+  // 通知主人审核（换 Bot 后同一 QQ 的 openid 会变化，旧映射会报 40011028；
+  // 通知失败不能影响注册本身，逐个尝试同平台映射，全失败只记警告）
+  const notifyText = session.text('sys.notify.register', { qq, nickname });
+  if (session.platform === 'onebot') {
+    try {
+      await session.bot.sendPrivateMessage(masterQQ, notifyText);
+    } catch (err: any) {
+      ctx.logger.warn(`[注册通知] 向主人 ${masterQQ} 发送私聊通知失败（注册已完成）：${err?.message || err}`);
+    }
   } else {
-    // 未映射则无法发送，可记录日志或改发群消息提醒
-    ctx.logger.warn(`主人 ${masterQQ} 在当前平台 ${session.platform} 未绑定，无法发送私聊通知`);
-    return; // 或尝试其他方式
+    const records = await ctx.database.get('user_platform_map', {
+      qq: masterQQ,
+      platform: session.platform
+    });
+    if (!records.length) {
+      ctx.logger.warn(`主人 ${masterQQ} 在当前平台 ${session.platform} 未绑定，无法发送私聊通知（注册已完成）`);
+      return;
+    }
+    let notified = false;
+    for (const record of records) {
+      try {
+        await session.bot.sendPrivateMessage(record.platform_user_id, notifyText);
+        notified = true;
+        break;
+      } catch (err: any) {
+        ctx.logger.warn(`[注册通知] 向主人 ${masterQQ} 的 ${record.platform_user_id} 发送私聊通知失败：${err?.message || err}`);
+      }
+    }
+    if (!notified) {
+      ctx.logger.warn(`[注册通知] 主人 ${masterQQ} 在当前平台 ${session.platform} 的所有映射均发送失败（注册已完成，请在当前 Bot 下私聊发送 WWC绑定QQ ${masterQQ} 更新映射）`);
+    }
   }
-}
-  // 修复：传递参数 qq 和 nickname
-  await session.bot.sendPrivateMessage(targetId, session.text('sys.notify.register', { qq, nickname }))
 }
 
 async function _do_check(
