@@ -283,6 +283,18 @@ gacha_group_member: {
   group_nickname: string;
   card: string;
 };
+    // WWC公告（管理员通过 WWC公告 新增，每条公告每群只发一次）
+    gacha_announcement: {
+      id: number;
+      content: string;
+      created_at: number;
+    };
+    // 群公告已发送记录（联合主键：group_id + announcement_id）
+    gacha_group_announcement: {
+      group_id: string;
+      announcement_id: number;
+      sent_at: number;
+    };
 user_platform_map: {
     platform: string;          // 如'onebot', 'qq_official'
     platform_user_id: string;  // 平台侧ID（QQ号或OpenID）
@@ -462,6 +474,10 @@ function planHighStarBroadcast(highStarCount: number, fixedCount: number): 'full
   if (fullTotal <= QQ_MAX_SEND_PER_TURN) return 'full';
   if (fixedCount + highStarCount <= QQ_MAX_SEND_PER_TURN) return 'compact';
   return 'merged';
+}
+// 本轮若已发送群公告，会占用 1 条被动消息额度，必须计入高星播报的配额规划
+function announcementSendCount(session: Session): number {
+  return (session as any).wwcAnnouncementSent ? 1 : 0;
 }
 /**
  * 发送高星播报，按 planHighStarBroadcast 的策略自适应条数。
@@ -1370,9 +1386,10 @@ async function _do_draw(
   }]);
   ctx.logger.info(`[普通抽卡] ${showName}(${qq}) 抽卡${draw_times}次，剩余${haveDraw - draw_times}，水汽+${waterVaporTotal}，热带扰动+${disturbanceTotal}，超级幸运：扰动+${luckyTotal.disturbance}、水汽+${luckyTotal.vapor}`);
   // 先算出本条指令要发多少条消息，再决定高星播报要不要带「风王出世」标题。
-  // 固定开销：结算结果 1 条（剩余抽数/水汽/扰动都拼在这条里，不单独占条）；超级幸运命中时 +1 条
+  // 固定开销：结算结果 1 条（剩余抽数/水汽/扰动都拼在这条里，不单独占条）；
+  // 超级幸运命中时 +1 条；本轮若发了群公告再 +1 条，避免挤掉高星播报导致消息被吞
   const luckyWillSend = luckyTotal.disturbance > 0 || luckyTotal.vapor > 0;
-  const fixedCount = 1 + (luckyWillSend ? 1 : 0);
+  const fixedCount = 1 + (luckyWillSend ? 1 : 0) + announcementSendCount(session);
   // 结果消息（先构建，供后续判断是否含升级/水汽/扰动附加行）
   let msg = session.text('tip.draw.complete', { name: showName });
   msg += "\n"
@@ -2730,6 +2747,75 @@ async function _do_broadcast(
   ctx.logger.info(`主人${masterQQ}执行全群广播，成功${sent}/${groups.length}个开启的群`);
   await session.send(build_msg(session, session.text('tip.broadcast.success', { count: sent })));
 }
+
+// ==========================
+// WWC公告 —— 管理员新增公告，各群首次触发 WWC 时发送一次
+// ==========================
+async function _do_announcement(
+  ctx: Context,
+  session: Session,
+  content: string,
+  masterQQ: string
+) {
+  const userQQ = await getUnifiedQQ(ctx, session);
+  if (userQQ !== masterQQ) {
+    ctx.logger.warn(`非主人${userQQ}尝试执行WWC公告，已拦截`);
+    await session.send(build_msg(session, session.text('error.common.noPermission')));
+    return;
+  }
+  const text = content.trim();
+  if (!text) {
+    await session.send(build_msg(session, '❌ 请填写公告内容，用法：WWC公告 <公告内容>'));
+    return;
+  }
+  const existing = await ctx.database.get('gacha_announcement', {});
+  const id = existing.reduce((max, row) => Math.max(max, row.id || 0), 0) + 1;
+  await ctx.database.create('gacha_announcement', {
+    id,
+    content: text,
+    created_at: Math.floor(Date.now() / 1000)
+  });
+  ctx.logger.info(`主人${masterQQ}新增WWC公告第${id}条：${text}`);
+  await session.send(build_msg(session, `✅ 公告已新增（第${id}条）！每个群在首次触发WWC指令时将自动发送一次，且每条公告每群只发送一次。`));
+}
+
+// 防止同群并发触发 WWC 时重复发送公告
+const sendingAnnouncementGroups = new Set<string>();
+// 群内首次触发 WWC 响应时，发送该群尚未发送过的公告（合并为一条消息，只占1条被动消息额度）
+async function _send_pending_announcements(ctx: Context, session: Session) {
+  if (!session.guildId || session.channelId?.startsWith('private')) return;
+  const groupId = session.guildId;
+  if (sendingAnnouncementGroups.has(groupId)) return;
+  sendingAnnouncementGroups.add(groupId);
+  try {
+    const [announcements, sentRecords] = await Promise.all([
+      ctx.database.get('gacha_announcement', {}),
+      ctx.database.get('gacha_group_announcement', { group_id: groupId })
+    ]);
+    if (!announcements.length) return;
+    const sentIds = new Set(sentRecords.map(r => r.announcement_id));
+    const pending = announcements
+      .filter(a => !sentIds.has(a.id))
+      .sort((a, b) => a.id - b.id);
+    if (!pending.length) return;
+    const text = '【WWC公告】\n' + pending.map(a => a.content).join('\n\n——————\n\n');
+    // 多条公告合并为 1 条消息，固定只占本轮 1 条被动消息额度
+    await session.send(build_msg(session, text));
+    const now = Math.floor(Date.now() / 1000);
+    await ctx.database.upsert('gacha_group_announcement', pending.map(a => ({
+      group_id: groupId,
+      announcement_id: a.id,
+      sent_at: now
+    })));
+    // 标记本轮已发送公告，供抽卡高星播报把这条计入 5 条消息配额，避免吞掉播报/结果
+    (session as any).wwcAnnouncementSent = true;
+    ctx.logger.info(`[WWC公告] 群${groupId}首次触发WWC，已发送公告${pending.map(a => a.id).join(',')}`);
+  } catch (err) {
+    ctx.logger.error(`[WWC公告] 群${groupId}发送公告失败：`, err);
+  } finally {
+    sendingAnnouncementGroups.delete(groupId);
+  }
+}
 // ==========================
 // WWC驳回 [QQ] —— 无报错最终版
 // ==========================
@@ -2797,6 +2883,7 @@ async function _do_help(ctx: Context, session: Session) {
     session.text("command.wwc.help.disturbDraw") + "\n" +
     session.text("command.wwc.help.disturbExchange") + "\n" +
     session.text("command.wwc.help.bindNickname") + "\n" +
+    session.text("command.wwc.help.announcement") + "\n" +
     session.text("command.wwc.help.tip");
   await session.send(build_msg(session, helpMsg));
 }
@@ -2949,6 +3036,17 @@ ctx.model.extend('user_platform_map', {
   platform_user_id: { type: 'string' },
   qq: { type: 'string' }
 }, { primary: ['platform', 'platform_user_id'] });
+// 15. WWC公告（管理员新增，每条每群只发一次）
+ctx.model.extend('gacha_announcement', {
+  id: { type: 'integer' },
+  content: { type: 'string' },
+  created_at: { type: 'integer' }
+}, { primary: ['id'] });
+ctx.model.extend('gacha_group_announcement', {
+  group_id: { type: 'string' },
+  announcement_id: { type: 'integer' },
+  sent_at: { type: 'integer' }
+}, { primary: ['group_id', 'announcement_id'] });
   // ======== 初始化默认数据（保留不变）=======
   await ctx.database.upsert('gacha_global_switch', [{ id: 1, status: 0 }])
   await ctx.database.upsert('gacha_sign_config', [{ id: 1, reset_hour: config.signResetHour, reset_minute: config.signResetMinute }])
@@ -3285,6 +3383,14 @@ ctx.command('WWC驳回 <QQ:string>', '驳回昵称申请，显示QQ或原昵称'
       const msg = content.join(' ').trim();
       await _do_broadcast(ctx, session, msg, config.masterQQ);
     });
+
+  ctx.command('WWC公告 <内容:text>', '新增WWC公告，仅主人可用；各群首次触发WWC时发送一次')
+    .alias('wwc公告')
+    .action(async (argv, content) => {
+      if (!argv.session) return;
+      await _do_announcement(ctx, argv.session, String(content ?? ''), config.masterQQ);
+    });
+
   // 7. 帮助指令
   ctx.command('WWChelp', '查看所有WWC指令的完整用法、示例和权限说明')
     .alias('wwchelp')
@@ -3485,7 +3591,7 @@ ctx.command('WWC驳回 <QQ:string>', '驳回昵称申请，显示QQ或原昵称'
   }
 
   // 绑定成功，将统一QQ挂载到 session 上供后续使用
-    const switchCmds = ['WWC开启', 'WWC关闭', 'WWC开启全部', 'WWC关闭全部'];
+    const switchCmds = ['WWC开启', 'WWC关闭', 'WWC开启全部', 'WWC关闭全部', 'WWC公告'];
     if (switchCmds.some(cmd => raw.startsWith(cmd))) return next();
     // 全局开关校验
     const globalSwitch = await ctx.database.get('gacha_global_switch', { id: 1 });
@@ -3495,6 +3601,8 @@ ctx.command('WWC驳回 <QQ:string>', '驳回昵称申请，显示QQ或原昵称'
       const groupSwitch = await ctx.database.get('gacha_group_switch', { group_id: session.guildId });
       if (groupSwitch.length && groupSwitch[0].status !== 1) return;
     }
+    // 群内通过绑定与开关校验后，发送该群尚未发送过的公告（每条公告每群只发一次）
+    await _send_pending_announcements(ctx, session);
     return next();
   });
 

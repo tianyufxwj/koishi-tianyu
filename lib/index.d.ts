@@ -191,6 +191,16 @@ declare module 'koishi' {
             group_nickname: string;
             card: string;
         };
+        gacha_announcement: {
+            id: number;
+            content: string;
+            created_at: number;
+        };
+        gacha_group_announcement: {
+            group_id: string;
+            announcement_id: number;
+            sent_at: number;
+        };
         user_platform_map: {
             platform: string;
             platform_user_id: string;

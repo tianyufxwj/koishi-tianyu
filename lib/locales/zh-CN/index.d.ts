@@ -15,6 +15,7 @@ declare const _default: {
     "command.wwc.help.disturbDraw": string;
     "command.wwc.help.disturbExchange": string;
     "command.wwc.help.bindNickname": string;
+    "command.wwc.help.announcement": string;
     "command.wwc.help.tip": string;
     "command.wwc.help.superLucky": string;
     "tip.register.success": string;
