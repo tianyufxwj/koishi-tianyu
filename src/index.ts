@@ -3429,7 +3429,16 @@ ctx.command('WWC驳回 <QQ:string>', '驳回昵称申请，显示QQ或原昵称'
         for (const table of RECOVER_MIGRATE_TABLES) {
           const rows = await db.get(table, { qq: oldUserId });
           if (!rows.length) continue;
-          await db.set(table, { qq: oldUserId }, { qq });
+          // gacha_user_card 主键是 id，qq 非主键，可直接 set；
+          // 其余表主键含 qq，Minato 禁止 set 修改主键，需先删旧行再按新 qq 插入
+          if (table === 'gacha_user_card') {
+            await db.set(table, { qq: oldUserId }, { qq });
+          } else {
+            await db.remove(table, { qq: oldUserId });
+            for (const row of rows) {
+              await db.create(table, { ...row, qq });
+            }
+          }
           migratedTables++;
           migratedRows += rows.length;
         }
