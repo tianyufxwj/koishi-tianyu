@@ -2732,7 +2732,8 @@ async function _do_broadcast(
   const userQQ = await getUnifiedQQ(ctx, session);
   if (userQQ !== masterQQ) {
     ctx.logger.warn(`非主人${userQQ}尝试执行全群广播，已拦截`);
-    return await session.send(build_msg(session, session.text('error.common.noPermission')));
+    await session.send(build_msg(session, session.text('error.common.noPermission')));
+    return;
   }
   const groups = await ctx.database.get('gacha_group_switch', { status: 1 });
   let sent = 0;
@@ -2797,6 +2798,7 @@ async function _send_pending_announcements(ctx: Context, session: Session) {
     const pending = announcements
       .filter(a => !sentIds.has(a.id))
       .sort((a, b) => a.id - b.id);
+    ctx.logger.info(`[WWC公告] 群${groupId}检查公告：共${announcements.length}条，已发${sentIds.size}条，待发${pending.length}条`);
     if (!pending.length) return;
     const text = '【WWC公告】\n' + pending.map(a => a.content).join('\n\n——————\n\n');
     // 多条公告合并为 1 条消息，固定只占本轮 1 条被动消息额度
@@ -3048,7 +3050,11 @@ ctx.model.extend('gacha_group_announcement', {
   sent_at: { type: 'integer' }
 }, { primary: ['group_id', 'announcement_id'] });
   // ======== 初始化默认数据（保留不变）=======
-  await ctx.database.upsert('gacha_global_switch', [{ id: 1, status: 0 }])
+  // 仅在首次初始化时写入默认关闭状态，避免重启覆盖主人已开启的全局开关
+  const existingGlobalSwitch = await ctx.database.get('gacha_global_switch', { id: 1 });
+  if (!existingGlobalSwitch.length) {
+    await ctx.database.upsert('gacha_global_switch', [{ id: 1, status: 0 }]);
+  }
   await ctx.database.upsert('gacha_sign_config', [{ id: 1, reset_hour: config.signResetHour, reset_minute: config.signResetMinute }])
   await ctx.database.get('gacha_user_sign', { qq: 'init' }).catch(() => {})
 
@@ -3557,11 +3563,12 @@ ctx.command('WWC驳回 <QQ:string>', '驳回昵称申请，显示QQ或原昵称'
 
   // ======== 全局中间件（保留，用于开关校验，补全完整逻辑）=======
   ctx.middleware(async (session, next) => {
-    const raw = session.content?.trim() || '';
-    if (!raw.startsWith('WWC')) return next();
-    // 跳过开关指令的校验，允许主人随时操作开关
-    // 跳过绑定指令（允许用户执行绑定，含大小写别名）
-    if (/^wwc绑定(qq|昵称)/i.test(raw)) return next();
+    // 剥离开头的 @机器人元素与命令前缀，避免群内 @触发时绕过校验与公告
+    const raw = (session.content?.trim() || '').replace(/^(<at\b[^>]*>\s*|\/\s*)+/i, '').trim();
+    if (!/^wwc/i.test(raw)) return next();
+    ctx.logger.debug(`[WWC中间件] raw=${JSON.stringify(raw)} guild=${session.guildId} channel=${session.channelId} platform=${session.platform} userId=${session.userId}`);
+    // 绑定/注册/审核/驳回/开关/公告/帮助指令放行，避免未绑定用户无法绑定或注册
+    if (/^wwc(绑定|注册|审核|驳回|开启|关闭|公告|help)/i.test(raw)) return next();
 
   const userId = session.userId;
 
@@ -3585,14 +3592,12 @@ ctx.command('WWC驳回 <QQ:string>', '驳回昵称申请，显示QQ或原昵称'
   if (!unifiedQQ) {
     // 未绑定，发送提示并阻止执行
     await session.send(
-      '检测到你尚未绑定QQ号，请私聊发送：\nWWC绑定QQ 你的QQ号\n若需找回旧昵称账号，可发送：WWC绑定昵称 你的昵称'
+      '检测到你尚未绑定QQ号，请发送 WWC绑定QQ 你的QQ号\n若需找回旧昵称账号，可发送：WWC绑定昵称 你的昵称'
     );
     return; // 不调用 next，拦截该消息
   }
 
   // 绑定成功，将统一QQ挂载到 session 上供后续使用
-    const switchCmds = ['WWC开启', 'WWC关闭', 'WWC开启全部', 'WWC关闭全部', 'WWC公告'];
-    if (switchCmds.some(cmd => raw.startsWith(cmd))) return next();
     // 全局开关校验
     const globalSwitch = await ctx.database.get('gacha_global_switch', { id: 1 });
     if (!globalSwitch.length || globalSwitch[0].status !== 1) return;
@@ -3604,7 +3609,7 @@ ctx.command('WWC驳回 <QQ:string>', '驳回昵称申请，显示QQ或原昵称'
     // 群内通过绑定与开关校验后，发送该群尚未发送过的公告（每条公告每群只发一次）
     await _send_pending_announcements(ctx, session);
     return next();
-  });
+  }, true);
 
   console.log('✅ 习习抽卡系统（xxck-1）插件加载成功！')
 }
