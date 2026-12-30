@@ -3601,10 +3601,15 @@ ctx.command('WWC驳回 <QQ:string>', '驳回昵称申请，显示QQ或原昵称'
     // 全局开关校验
     const globalSwitch = await ctx.database.get('gacha_global_switch', { id: 1 });
     if (!globalSwitch.length || globalSwitch[0].status !== 1) return;
-    // 群聊开关校验（私聊跳过）
+    // 群聊开关校验（私聊跳过）：新群首次使用默认写入开启状态
     if (session.guildId && !session.channelId?.startsWith('private')) {
       const groupSwitch = await ctx.database.get('gacha_group_switch', { group_id: session.guildId });
-      if (groupSwitch.length && groupSwitch[0].status !== 1) return;
+      if (!groupSwitch.length) {
+        await ctx.database.upsert('gacha_group_switch', [{ group_id: session.guildId, status: 1 }]);
+        ctx.logger.info(`[WWC] 新群${session.guildId}首次使用，默认开启群开关`);
+      } else if (groupSwitch[0].status !== 1) {
+        return;
+      }
     }
     // 群内通过绑定与开关校验后，发送该群尚未发送过的公告（每条公告每群只发一次）
     await _send_pending_announcements(ctx, session);
