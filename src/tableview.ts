@@ -92,7 +92,7 @@ export interface TableActionView {
   /** 按钮下方小字（如 改花色 / 换一张 / 倍率） */
   sub?: string
   tone: TableActionTone
-  /** 点击后发送的私聊指令（网页交互牌桌使用；图片模式忽略） */
+  /** 该操作对应的私聊指令（接口数据：点击后发送；QQ 图片模式忽略） */
   cmd?: string
 }
 
@@ -112,13 +112,13 @@ export interface TableChanceView {
   tip: string
   candidates: TableChanceCandidateView[]
   pendingText?: string
-  /** 候选牌点击后的指令前缀：普通机会牌等待序号输入（留空），已胡自动回合用「双龙胡牌选择 」 */
+  /** 点击候选牌后发送指令的前缀（接口数据）：普通机会牌等待序号输入（留空），已胡自动回合用「双龙胡牌选择 」 */
   cmdPrefix?: string
-  /** 取消并放回按钮的点击指令（仅普通机会牌分步选择需要） */
+  /** 「取消并放回」按钮发送的指令（接口数据，仅普通机会牌分步选择需要） */
   cancelCmd?: string
 }
 
-/** 多选候选操作项（吃/碰/明杠/暗杠/补杠多选时点击选择） */
+/** 多选候选操作项（接口数据） */
 export interface TableChoiceItemView {
   /** 操作名，如「碰牌 1」 */
   label: string
@@ -128,7 +128,7 @@ export interface TableChoiceItemView {
   cmd: string
 }
 
-/** 多选候选操作面板 */
+/** 多选候选操作面板（接口数据：标题 + 可点击选项） */
 export interface TableChoicePanelView {
   title: string
   items: TableChoiceItemView[]
@@ -195,8 +195,8 @@ export interface TableViewModel {
   multiTag?: string
   /** 功能牌使用页：机会牌选牌遮罩 */
   chance?: TableChanceView
-  /** 多选候选操作面板（吃/碰/明杠/暗杠/补杠存在多个候选时可点击选择） */
-  choicePanel?: TableChoicePanelView
+  /** 多个候选可选的吃/碰/明杠/暗杠/补杠选项（接口数据） */
+  opChoices?: TableChoicePanelView
 }
 
 export interface FanDetailCellView {
@@ -325,50 +325,31 @@ function renderTingPanel(ting: TableTingView | undefined, opts: { compact?: bool
 function renderActionButtons(buttons: TableActionView[], multiTag?: string): string {
   if (!buttons.length) return ''
   const html = buttons.map(b => {
-    const cmdAttr = b.cmd ? ` data-cmd="${esc(b.cmd)}"` : ''
     if (b.tone === 'white') {
       const sub = b.sub ? `<span class="ab-sub">${esc(b.sub)}</span>` : ''
-      return `<div class="action-glow"${cmdAttr}><span class="ab-glow-label">${esc(b.label)}</span>${sub}</div>`
+      return `<div class="action-glow"><span class="ab-glow-label">${esc(b.label)}</span>${sub}</div>`
     }
     const sub = b.sub ? `<span class="ab-sub">${esc(b.sub)}</span>` : ''
-    return `<div class="action-btn tone-${b.tone}"${cmdAttr}><span class="ab-circle">${esc(b.label)}</span>${sub}</div>`
+    return `<div class="action-btn tone-${b.tone}"><span class="ab-circle">${esc(b.label)}</span>${sub}</div>`
   }).join('')
   const tag = multiTag ? `<span class="multi-tag">${esc(multiTag)}</span>` : ''
-  // 「过」固定占据操作栏最右槽位；本状态没有「过」时右侧留出同宽空位，
-  // 避免「过」点击后新画面在同一个像素位置换成「补杠」等其它指令导致误触
-  const noPass = buttons.some(b => b.cmd === '双龙过') ? '' : ' no-pass'
-  return `<div class="action-buttons${noPass}">${html}${tag}</div>`
+  return `<div class="action-buttons">${html}${tag}</div>`
 }
 
 /** 机会牌选牌页（「请选择你想要的牌」大牌面 + 补杠/胡倍率标 + 副标题提示） */
 function renderChanceOverlay(chance: TableChanceView): string {
-  const cards = chance.candidates.map((c, i) => {
+  const cards = chance.candidates.map(c => {
     const gang = c.canGang ? `<span class="ch-gang ${c.gangLabel && c.gangLabel.length > 1 ? 'wide' : ''}">${esc(c.gangLabel || '杠')}</span>` : ''
     const hu = c.canHu ? `<span class="ch-hu">胡 ${esc(formatMultiShort(c.huMulti || 0))}倍</span>` : ''
-    return `<div class="ch-card-wrap" data-cmd="${esc((chance.cmdPrefix || '') + (i + 1))}">${renderCard(c.card, 'xl')}${gang}${hu}</div>`
+    return `<div class="ch-card-wrap">${renderCard(c.card, 'xl')}${gang}${hu}</div>`
   }).join('')
   const pending = chance.pendingText
     ? `<div class="ch-pending"><span class="ch-spin"></span>${esc(chance.pendingText)}</div>` : ''
-  const cancel = chance.cancelCmd
-    ? `<div class="ch-cancel" data-cmd="${esc(chance.cancelCmd)}">取消并放回</div>` : ''
   return `<div class="chance-overlay">
     <div class="ch-head"><i></i><span>${esc(chance.title)}</span><i></i></div>
     <div class="ch-cards">${cards}</div>
     <div class="ch-tip">${esc(chance.tip)}<span class="ch-q">?</span></div>
-    ${cancel}
     ${pending}
-  </div>`
-}
-
-/** 多选候选操作面板（吃/碰/明杠/暗杠/补杠多选时点击直接发送对应指令） */
-function renderChoicePanel(panel: TableChoicePanelView): string {
-  const items = panel.items.map(it => `<div class="cp-item" data-cmd="${esc(it.cmd)}">
-      <span class="cp-main"><b>${esc(it.label)}</b>${it.sub ? `<span class="cp-sub">${esc(it.sub)}</span>` : ''}</span>
-      <span class="cp-go">点击选择</span>
-    </div>`).join('')
-  return `<div class="choice-panel">
-    <div class="cp-head">${esc(panel.title)}</div>
-    <div class="cp-list">${items}</div>
   </div>`
 }
 
@@ -563,7 +544,6 @@ const APP_CSS = `
 
   /* 大圆操作按钮 / 自摸发光字 */
   .action-buttons { position: absolute; right: 128px; bottom: 126px; z-index: 6; display: flex; align-items: flex-end; gap: 10px; }
-  .action-buttons.no-pass { padding-right: 62px; }
   .action-glow { display: flex; flex-direction: column; align-items: center; line-height: 1; }
   .ab-glow-label { font-size: 32px; font-weight: 900; color: #fff; letter-spacing: 3px; text-shadow: 0 0 10px rgba(255,150,60,.85), 0 2px 4px rgba(0,0,0,.7), 0 0 22px rgba(255,110,30,.55); }
   .ab-sub { font-size: 10px; font-weight: 800; color: #ffe08a; text-shadow: 0 1px 2px rgba(0,0,0,.7); margin-top: 2px; white-space: nowrap; }
@@ -617,25 +597,9 @@ const APP_CSS = `
     padding: 2px 11px; border-radius: 999px; background: linear-gradient(180deg, #ffb347 0%, #f06f12 100%); border: 1px solid #ffe0b0; box-shadow: 0 2px 6px rgba(0,0,0,.4); }
   .ch-tip { margin-top: 34px; display: inline-flex; align-items: center; gap: 7px; font-size: 16px; font-weight: 800; color: #fff; letter-spacing: .5px; text-shadow: 0 1px 3px rgba(0,0,0,.55); }
   .ch-q { width: 20px; height: 20px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; font-size: 12px; font-weight: 900; color: #fff; background: rgba(255,255,255,.24); border: 1px solid rgba(255,255,255,.65); }
-  .ch-cancel { margin-top: 12px; padding: 6px 22px; border-radius: 999px; font-size: 13px; font-weight: 800; color: #eaf2ff;
-    background: rgba(255,255,255,.13); border: 1px solid rgba(210,228,255,.6); box-shadow: 0 2px 8px rgba(0,0,0,.35); }
   .ch-pending { position: absolute; left: 26px; bottom: 44px; display: inline-flex; align-items: center; gap: 8px; height: 34px; padding: 0 16px; border-radius: 999px; font-size: 12px; font-weight: 800; color: #eaf2ff;
     background: linear-gradient(180deg, #6d9be0 0%, #3a66b4 100%); border: 1px solid rgba(210,228,255,.7); box-shadow: 0 3px 8px rgba(0,0,0,.4); }
   .ch-spin { width: 12px; height: 12px; border-radius: 50%; border: 2px solid rgba(255,255,255,.45); border-top-color: #fff; display: inline-block; }
-
-  /* 多选候选操作面板（吃/碰/明杠/暗杠/补杠多选时点击选择） */
-  .choice-panel { position: absolute; inset: 0; z-index: 28; display: flex; flex-direction: column; align-items: center; justify-content: center;
-    background: rgba(8,13,26,.74); padding: 18px 24px; }
-  .cp-head { font-size: 18px; font-weight: 900; color: #fff; letter-spacing: 1px; margin-bottom: 12px; text-shadow: 0 2px 6px rgba(0,0,0,.6); }
-  .cp-list { display: flex; flex-direction: column; gap: 8px; width: 660px; max-height: 400px; overflow-y: auto; }
-  .cp-item { display: flex; align-items: center; gap: 12px; padding: 9px 14px; border-radius: 10px; cursor: pointer;
-    background: linear-gradient(180deg, rgba(62,94,160,.94) 0%, rgba(40,64,118,.94) 100%); border: 1px solid rgba(160,196,255,.45);
-    box-shadow: 0 3px 10px rgba(0,0,0,.35); }
-  .cp-item:hover { filter: brightness(1.16); border-color: rgba(255,214,120,.8); }
-  .cp-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-  .cp-main b { font-size: 15px; font-weight: 900; color: #ffe9b0; }
-  .cp-sub { font-size: 12px; color: #dbe6f7; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .cp-go { flex: 0 0 auto; font-size: 12px; font-weight: 800; color: #9ec4ff; }
 
   /* 场景下方：插件提示条（原文字说明保留） */
   .tips { padding: 8px 14px 10px; background: #141c2b; }
@@ -713,13 +677,10 @@ export function buildTableViewHTML(model: TableViewModel): string {
   const self = model.self
   const marks = model.selfGangMarks || []
   const handSlots = model.selfHand.length
-    ? model.selfHand.map((c, i) => {
-        const cmdAttr = c.uid !== undefined ? ` data-cmd="双龙出牌 ${esc(c.uid)}"` : ''
-        return `<div class="hand-slot"${cmdAttr}>${marks[i] ? '<span class="gang-mark">补杠</span>' : ''}${renderCard(c, 'lg', { uid: true })}</div>`
-      }).join('')
+    ? model.selfHand.map((c, i) => `<div class="hand-slot">${marks[i] ? '<span class="gang-mark">补杠</span>' : ''}${renderCard(c, 'lg', { uid: true })}</div>`).join('')
     : '<span class="empty-hand">无手牌</span>'
   const poolHtml = model.poolCard
-    ? `<span class="pool-sep"></span><div class="pool-slot" data-cmd="双龙出牌">${model.poolGangMark ? '<span class="gang-mark">补杠</span>' : ''}${renderCard(model.poolCard, 'lg pool', { uid: true })}</div>`
+    ? `<span class="pool-sep"></span><div class="pool-slot">${model.poolGangMark ? '<span class="gang-mark">补杠</span>' : ''}${renderCard(model.poolCard, 'lg pool', { uid: true })}</div>`
     : ''
 
   const discardTiles: TableCardView[] = model.discardTiles && model.discardTiles.length
@@ -738,7 +699,6 @@ export function buildTableViewHTML(model: TableViewModel): string {
   const buttons = model.actionButtons || []
   const buttonHtml = renderActionButtons(buttons, model.multiTag)
   const chanceHtml = model.chance ? renderChanceOverlay(model.chance) : ''
-  const choiceHtml = model.choicePanel ? renderChoicePanel(model.choicePanel) : ''
 
   const promptHtml = model.prompt
     ? `<div class="prompt-strip"><span class="prompt-tag">提示</span><div class="prompt-text">${esc(model.prompt)}</div></div>`
@@ -813,63 +773,13 @@ ${APP_CSS}
       <span class="bar-sep"></span>
       <span class="flower-stat"><span class="fl-label">叠花</span>${(model.selfFlowers?.suits || []).map(s => `<span class="fl-suit${s.red ? ' red' : ''}">${esc(s.symbol)}<b>${s.count}</b></span>`).join('')}</span>
     </div>
-    ${choiceHtml}
     ${chanceHtml}
   </div>
   ${tipsHtml}
 </div>
-${INTERACTIVE_SCRIPT}
 </body>
 </html>`
 }
-
-/** 网页交互牌桌：仅在 iframe 内生效，点击带 data-cmd 的元素直接把指令交给父页面发送 */
-const INTERACTIVE_SCRIPT = `<script>
-if (window.parent !== window) {
-  // 新牌桌加载后先锁定一小段时间：服务端在点击后毫秒级直推新牌桌并整页替换 iframe，
-  // 操作栏按钮位置相近，连点的第二下若落在新画面上可能按到另一个指令。
-  // 另外必须在本页完成一次「按下 -> 抬起」才生效（按住跨页/按键合成不会触发），
-  // 且一旦发送过指令就锁住整张旧牌桌，避免重复发送（新牌桌到达或超时后自动解锁）。
-  var armedAt = Date.now()
-  var LOCK_MS = 560
-  var sent = false
-  var downAt = 0
-  function markDown() { downAt = Date.now() }
-  document.addEventListener('pointerdown', markDown, true)
-  if (!window.PointerEvent) {
-    document.addEventListener('touchstart', markDown, true)
-    document.addEventListener('mousedown', markDown, true)
-  }
-  document.addEventListener('click', function (e) {
-    if (sent) return
-    var now = Date.now()
-    if (now - armedAt < LOCK_MS) return
-    if (!downAt || downAt - armedAt < LOCK_MS) return
-    var el = e.target;
-    while (el && el !== document.body) {
-      if (el.getAttribute && el.getAttribute('data-cmd')) {
-        sent = true
-        downAt = 0
-        document.documentElement.classList.add('cmd-sent')
-        // 兜底：若服务端迟迟没有推送新牌桌，超时后恢复可点
-        setTimeout(function () {
-          if (sent) {
-            sent = false
-            document.documentElement.classList.remove('cmd-sent')
-          }
-        }, 2500)
-        window.parent.postMessage({ type: 'xxsl:cmd', text: el.getAttribute('data-cmd') }, '*');
-        return;
-      }
-      el = el.parentElement;
-    }
-  });
-  var style = document.createElement('style');
-  style.textContent = '[data-cmd]{cursor:pointer} [data-cmd]:hover{filter:brightness(1.12)}'
-    + ' .cmd-sent [data-cmd]{pointer-events:none!important;opacity:.55;filter:grayscale(.35)}';
-  document.head.appendChild(style);
-}
-</script>`
 
 /** 独立「番型明细」图片：还原真实对局点击番型数弹出的「胡 X张 总计 Y倍」浅蓝网格面板 */
 export function buildFanDetailHTML(view: FanDetailViewModel): string {
