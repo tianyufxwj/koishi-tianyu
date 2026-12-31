@@ -1,6 +1,7 @@
 # koishi-plugin-xxsl-1
 
 [![npm](https://img.shields.io/npm/v/koishi-plugin-xxsl-1?style=flat-square)](https://www.npmjs.com/package/koishi-plugin-xxsl-1)
+[![GitHub](https://img.shields.io/badge/github-koishi--tianyu%2Fxxsl--1-181717?style=flat-square&logo=github)](https://github.com/tianyufxwj/koishi-tianyu/tree/xxsl-1)
 
 双龙牌（欢乐斗地主双龙牌简化版）Koishi 插件。
 
