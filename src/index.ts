@@ -624,7 +624,7 @@ function buildAddGangCandidates(player: ShuangLongPlayer): AddGangCandidate[] {
 
 function formatAddGangCandidates(candidates: AddGangCandidate[]): string {
   const listed = candidates.slice(0, MAX_OPERATION_CANDIDATES)
-  const lines = [`当前共有 ${candidates.length} 种补杠选择，请发送「双龙补杠 <序号>」选择：`]
+  const lines = [`当前共有 ${candidates.length} 种补杠选择，请点击候选项或发送「双龙补杠 <序号>」选择：`]
   listed.forEach((cand, i) => {
     const from = cand.fromPool ? '摸牌区' : '手牌'
     lines.push(`${i + 1}. 牌组#${cand.groupId}（${cand.currentLabel}）+ ${from} ${formatCandidateCard(cand.card)} → ${cand.resultLabel}`)
@@ -634,6 +634,21 @@ function formatAddGangCandidates(candidates: AddGangCandidate[]): string {
   } else {
     lines.push('也可发送「双龙补杠 <组id> <手牌uid>」直接指定（组id见牌桌牌组#，手牌uid见「双龙手牌」）')
   }
+  return lines.join('\n')
+}
+
+/** 已胡自动回合中，待补杠牌可追加的牌组（与 web 多选面板顺序一致，按玩家牌组顺序） */
+function buildHuGangGroups(player: ShuangLongPlayer, pendingCard: GameCard | null | undefined): Group[] {
+  if (!pendingCard) return []
+  return player.groups.filter(g => g.cards.length < 10
+    && (isKeziCards([...g.cards, pendingCard]) || isShunziCards([...g.cards, pendingCard]) || isTonghuaCards([...g.cards, pendingCard])))
+}
+
+function formatHuGangCandidates(groups: Group[], pendingCard: GameCard): string {
+  const lines = [`当前共有 ${groups.length} 个牌组可用 ${formatCardShort(pendingCard)} 补杠，请点击候选项或发送「双龙补杠 <序号>」选择：`]
+  groups.forEach((g, i) => {
+    lines.push(`${i + 1}. 牌组#${g.groupId}（${GROUP_TYPE_MAP[g.type] || g.type}x${g.cards.length}）`)
+  })
   return lines.join('\n')
 }
 
@@ -1109,7 +1124,7 @@ function getPlayerOperations(room: Room, playerIdx: number): string {
       if (hpChoice.canHu) ops.push('胡')
       if (hpChoice.canGang) ops.push('补杠')
       if (!hpChoice.canHu) ops.push('打出')
-      return `可用操作（胡牌自动回合）：\n${ops.join('\n')}\n请使用「双龙胡牌选择 <选项>」${hpChoice.canGang ? '（补杠也可直接发送「双龙补杠」）' : ''}`
+      return `可用操作（胡牌自动回合）：\n${ops.join('\n')}\n请使用「双龙胡牌选择 <选项>」${hpChoice.canGang ? '（补杠请发送「双龙补杠 <序号>」点选牌组）' : ''}`
     }
     if (hpChoice.type === 'chance') {
       return `可用操作（机会牌）：\n请使用「双龙胡牌选择 <序号>」选择候选牌（发送「双龙胡牌选择 列表」可重看候选）`
@@ -1161,7 +1176,7 @@ function getPlayerOperations(room: Room, playerIdx: number): string {
     }
     const quickNotes: string[] = []
     if (ops.includes('暗杠')) quickNotes.push('（快捷指令：双龙暗杠，无参数自动执行，多选时按提示序号）')
-    if (ops.includes('补杠')) quickNotes.push('（快捷指令：双龙补杠，无参数自动执行，多选时按提示序号）')
+    if (ops.includes('补杠')) quickNotes.push('（快捷指令：双龙补杠，列候选后点选序号，不会自动执行）')
     const quickNote = quickNotes.length ? `\n${quickNotes.join('\n')}` : ''
     return `可用操作：\n${ops.join('\n')}${quickNote}\n${describeTingPai(game, playerIdx)}`
   }
@@ -1479,8 +1494,8 @@ function buildTableViewModel(room: Room, playerIdx: number, config: Config, opts
   if (opts.showOps !== false) {
     const selfUid = room.players[playerIdx]
     const items: TableChoiceItemView[] = []
-    const pushCandidates = (label: string, cmd: string, subs: string[]) => {
-      if (subs.length <= 1) return
+    const pushCandidates = (label: string, cmd: string, subs: string[], minCount = 2) => {
+      if (subs.length < minCount) return
       subs.forEach((sub, i) => items.push({ label: `${label} ${i + 1}`, sub, cmd: `${cmd} ${i + 1}` }))
     }
     const isResponding = !!room.pendingCandidateUids && room.pendingCandidateUids.includes(selfUid)
@@ -1492,20 +1507,18 @@ function buildTableViewModel(room: Room, playerIdx: number, config: Config, opts
       if (ops.includes('明杠')) pushCandidates('明杠', '双龙明杠', buildMingGangCandidates(selfPlayer.hand, respCard).map(c => withOut(c.cards, c.typeLabel)))
     } else if (selfTurnReady) {
       if (ops.includes('暗杠')) pushCandidates('暗杠', '双龙暗杠', buildAnGangCandidates(selfPlayer).map(c => `${c.cards.map(formatCardShort).join(' ')}（${c.typeLabel}）`))
-      if (ops.includes('补杠')) pushCandidates('补杠', '双龙补杠', buildAddGangCandidates(selfPlayer).map(c => `牌组#${c.groupId}（${c.currentLabel}）+ ${c.fromPool ? '摸牌区' : '手牌'} ${formatCardShort(c.card)} → ${c.resultLabel}`))
+      if (ops.includes('补杠')) pushCandidates('补杠', '双龙补杠', buildAddGangCandidates(selfPlayer).map(c => `牌组#${c.groupId}（${c.currentLabel}）+ ${c.fromPool ? '摸牌区' : '手牌'} ${formatCardShort(c.card)} → ${c.resultLabel}`), 1)
     } else {
       const hpChoice = room.huPlayerPendingChoice
       if (hpChoice && hpChoice.type === 'huGang' && hpChoice.canGang && hpChoice.playerUid === selfUid && hpChoice.pendingCard) {
         const pc = hpChoice.pendingCard
-        const groups = selfPlayer.groups.filter(g => g.cards.length < 10
-          && (isKeziCards([...g.cards, pc]) || isShunziCards([...g.cards, pc]) || isTonghuaCards([...g.cards, pc])))
-        if (groups.length > 1) {
-          groups.forEach((g, i) => items.push({
-            label: `补杠 ${i + 1}`,
-            sub: `牌组#${g.groupId}（${GROUP_TYPE_MAP[g.type] || g.type}x${g.cards.length}）+ ${formatCardShort(pc)}`,
-            cmd: `双龙补杠 ${i + 1}`,
-          }))
-        }
+        // 已胡自动回合：只要可补杠就列出牌组候选（仅一个牌组也由玩家点选，不自动执行）
+        const groups = buildHuGangGroups(selfPlayer, pc)
+        groups.forEach((g, i) => items.push({
+          label: `补杠 ${i + 1}`,
+          sub: `牌组#${g.groupId}（${GROUP_TYPE_MAP[g.type] || g.type}x${g.cards.length}）+ ${formatCardShort(pc)}`,
+          cmd: `双龙补杠 ${i + 1}`,
+        }))
       }
     }
     if (items.length) opChoices = { title: '请选择操作（点击下方选项）', items }
@@ -2286,7 +2299,7 @@ export function apply(ctx: Context, config: Config) {
   双龙碰 [手牌uids] [源uid] - 碰牌（响应时使用）。无参数自动执行唯一组合；多选时发送 双龙碰 <序号>；也可用 双龙碰 201,202 [203]
   双龙明杠 [手牌uids] [源uid] - 明杠（响应时使用），3张手牌。无参数自动执行唯一组合；多选时发送 双龙明杠 <序号>；也可用 双龙明杠 301,302,303 [304]
   双龙暗杠 [手牌uids] - 暗杠（自己回合内），4张手牌。无参数自动执行唯一组合；多选时发送 双龙暗杠 <序号>；也可用 双龙暗杠 401,402,403,404
-  双龙补杠 [组id或序号] [手牌uid] - 补杠（自己回合内）。无参数自动执行唯一选择，多选时发送 双龙补杠 <序号>；也可用 双龙补杠 1 501（组id 手牌uid），省略手牌uid则用摸牌区牌。已胡自动回合摸到可补杠的牌时同样可直接发送 双龙补杠（多牌组时发 双龙补杠 <序号>，等同 双龙胡牌选择 补杠）
+  双龙补杠 [组id或序号] [手牌uid] - 补杠（自己回合内）。无参数只列出候选、不自动执行，请点选候选项或发送 双龙补杠 <序号>；也可用 双龙补杠 1 501（组id 手牌uid），省略手牌uid则用摸牌区牌。已胡自动回合摸到可补杠的牌时发送 双龙补杠 列出可补杠牌组，再点选/发送 双龙补杠 <序号> 指定（等同 双龙胡牌选择 补杠）
   双龙胡             - 胡牌（响应别人打出或确认自摸）。例：双龙胡
   双龙过             - 放弃当前操作（响应或放弃胡牌）。例：双龙过
   双龙推荐            - 查看当前推演结果（推荐大番；图片模式发牌型推荐图）
@@ -2309,8 +2322,8 @@ export function apply(ctx: Context, config: Config) {
   · 所有需要指定牌uid的操作，请先使用 双龙手牌 获取对应牌的uid。
   · 别人打出的牌uid会在群聊中显示，请从提示中获取（例如 "打出[123]"）。
   · 手牌uids 若有多个，用英文逗号分隔，不含空格。
-  · 吃/碰/明杠/暗杠/补杠支持无参数自动选择：只有一种组合时直接执行；有多种时按提示发送「指令 序号」（如 双龙暗杠 1、双龙补杠 1）选择。
-  · 已胡后禁止暗杠、只允许补杠：自动摸打回合摸到可补杠的牌时可直接发送 双龙补杠（或 双龙补杠 <序号> 指定牌组），等同「双龙胡牌选择 补杠」。
+  · 吃/碰/明杠/暗杠支持无参数自动选择：只有一种组合时直接执行；有多种时按提示发送「指令 序号」（如 双龙暗杠 1）选择。补杠不自动执行：无论几个候选，双龙补杠 都只列出候选，需点选候选项或发送 双龙补杠 <序号>。
+  · 已胡后禁止暗杠、只允许补杠：自动摸打回合摸到可补杠的牌时发送 双龙补杠（或点选「补杠 N」）列出/选择牌组，发送 双龙补杠 <序号> 执行；也可用「双龙胡牌选择 补杠」列出可补杠牌组。
   · 也可继续用 手牌uids 写法直接指定；源uid可省略，默认取最近打出的牌。
   · 牌桌图片中每个牌组标题前的 #数字 即牌组id（如 #1 同花顺x6），手牌/摸牌区牌面左上角小字为牌uid。
   · 单人模式：无需开房，直接"双龙开始 单人"即可自动建房开局，默认无改色，可追加 改色/无改色 指定颜色（例："双龙开始 单人 改色"；也可沿用先开房再开始的旧流程）；其余三家由AI代玩（AI不胡、不补杠、响应默认过）。此模式本局照常计分，但不计入排行榜分数。
@@ -2794,8 +2807,7 @@ export function apply(ctx: Context, config: Config) {
       room.huPlayerPendingChoice = null
       return '补杠目标或待补杠牌缺失'
     }
-    const canGangGroups = player.groups.filter(g => g.cards.length < 10
-      && (isKeziCards([...g.cards, pendingCard]) || isShunziCards([...g.cards, pendingCard]) || isTonghuaCards([...g.cards, pendingCard])))
+    const canGangGroups = buildHuGangGroups(player, pendingCard)
     if (canGangGroups.length === 0) {
       room.huPlayerPendingChoice = null
       return '找不到可补杠的牌组'
@@ -2849,7 +2861,7 @@ export function apply(ctx: Context, config: Config) {
     return null
   }
 
-  ctx.command('双龙补杠 [组id或序号] [手牌uid]', '补杠（私聊）：无参数自动选择，多选时按提示序号；已胡自动回合摸到可补杠牌可直接发送')
+  ctx.command('双龙补杠 [组id或序号] [手牌uid]', '补杠（私聊）：无参数列出候选不自动执行，点选候选项或发送序号；已胡自动回合摸到可补杠牌时同样先列候选')
     .action(async ({ session }, targetRaw, handUidRaw) => {
       if (!session) return '无法获取会话信息'
       if (session.guildId) return '请私聊使用此指令'
@@ -2871,25 +2883,24 @@ export function apply(ctx: Context, config: Config) {
           if (huChoice.type !== 'huGang') return '当前有待处理的胡牌自动回合选择，请先使用「双龙胡牌选择」完成当前选择'
           if (!huChoice.canGang) return `当前摸到的 ${huChoice.pendingCard ? formatCardShort(huChoice.pendingCard) : '牌'} 不能补杠，请使用「双龙胡牌选择」选择胡或打出`
           const huPendingCard = huChoice.pendingCard
-          const huGangGroups = huPendingCard
-            ? opPlayer.groups.filter(g => g.cards.length < 10
-              && (isKeziCards([...g.cards, huPendingCard]) || isShunziCards([...g.cards, huPendingCard]) || isTonghuaCards([...g.cards, huPendingCard])))
-            : []
+          const huGangGroups = buildHuGangGroups(opPlayer, huPendingCard)
+          if (!huPendingCard || huGangGroups.length === 0) return '找不到可补杠的牌组'
           let overrideGroupId: number | undefined
           const argStr = targetRaw === undefined ? '' : String(targetRaw).trim()
-          if (argStr) {
-            if (!/^\d+$/.test(argStr)) return '已胡补杠无需手牌uid：可发送「双龙补杠」直接补杠，或发送「双龙补杠 <牌组序号/组id>」指定牌组'
-            if (handUidRaw !== undefined && String(handUidRaw).trim()) return '已胡补杠无需手牌uid：可发送「双龙补杠」直接补杠，或发送「双龙补杠 <牌组序号/组id>」指定牌组'
-            const n = parseInt(argStr, 10)
-            const byId = huGangGroups.find(g => g.groupId === n)
-            const byIdx = n >= 1 && n <= huGangGroups.length ? huGangGroups[n - 1] : undefined
-            const picked = byId || byIdx
-            if (!picked) {
-              const opts = huGangGroups.map((g, i) => `${i + 1}. 牌组#${g.groupId}（${GROUP_TYPE_MAP[g.type] || g.type}x${g.cards.length}）`).join('\n')
-              return `序号 ${n} 无效；可补杠牌组：\n${opts}\n请发送「双龙补杠」自动执行，或发送「双龙补杠 <序号>」指定`
-            }
-            overrideGroupId = picked.groupId
+          if (!argStr) {
+            // 无参数只列出候选，不自动执行；由玩家点选候选项或发送序号
+            return formatHuGangCandidates(huGangGroups, huPendingCard)
           }
+          if (!/^\d+$/.test(argStr)) return '已胡补杠无需手牌uid：请点选候选项或发送「双龙补杠 <牌组序号>」选择牌组'
+          if (handUidRaw !== undefined && String(handUidRaw).trim()) return '已胡补杠无需手牌uid：请点选候选项或发送「双龙补杠 <牌组序号>」选择牌组'
+          const n = parseInt(argStr, 10)
+          const byIdx = n >= 1 && n <= huGangGroups.length ? huGangGroups[n - 1] : undefined
+          const byId = huGangGroups.find(g => g.groupId === n)
+          const picked = byIdx || byId
+          if (!picked) {
+            return `序号 ${n} 无效；\n${formatHuGangCandidates(huGangGroups, huPendingCard)}`
+          }
+          overrideGroupId = picked.groupId
           const errMsg = await executeHuPlayerGang(room, ctx, session as Session, huChoice, overrideGroupId)
           if (errMsg) return errMsg
           return
@@ -2908,9 +2919,8 @@ export function apply(ctx: Context, config: Config) {
         if (candidates.length === 0) {
           return '当前没有可补杠的组合（需已有牌组，且摸牌区或手牌中有普通牌/癞子可追加成刻子、顺子或同花）'
         }
-        if (candidates.length > 1) return formatAddGangCandidates(candidates)
-        groupId = candidates[0].groupId
-        handUid = candidates[0].card.uid
+        // 无论候选数量（含唯一候选）都只列出候选，由玩家点选候选项或发送序号，不自动执行补杠
+        return formatAddGangCandidates(candidates)
       } else if (!handStr && /^\d+$/.test(targetStr)) {
         const n = parseInt(targetStr, 10)
         const candidates = buildAddGangCandidates(opPlayer)
@@ -3158,11 +3168,22 @@ export function apply(ctx: Context, config: Config) {
             await executeCurrentTurn(room, ctx)
           }
           return
-        } else if (option === '补杠') {
+        } else if (option === '补杠' || String(option ?? '').trim().startsWith('补杠')) {
           if (!choice.canGang) return '当前不能补杠'
-          const errMsg = await executeHuPlayerGang(room, ctx, session as Session, choice)
-          if (errMsg) return errMsg
-          return
+          const pendingCard = choice.pendingCard
+          const gangGroups = buildHuGangGroups(player, pendingCard)
+          if (!pendingCard || gangGroups.length === 0) return '找不到可补杠的牌组'
+          // 「双龙胡牌选择 补杠 <序号>」直接指定牌组；仅「补杠」只列出候选，由玩家点选候选项或发送「双龙补杠 <序号>」
+          const pickM = String(option ?? '').trim().match(/^补杠\s*(\d+)$/)
+          if (pickM) {
+            const n = parseInt(pickM[1], 10)
+            const picked = (n >= 1 && n <= gangGroups.length ? gangGroups[n - 1] : undefined) || gangGroups.find(g => g.groupId === n)
+            if (!picked) return `序号 ${n} 无效；\n${formatHuGangCandidates(gangGroups, pendingCard)}`
+            const errMsg = await executeHuPlayerGang(room, ctx, session as Session, choice, picked.groupId)
+            if (errMsg) return errMsg
+            return
+          }
+          return formatHuGangCandidates(gangGroups, pendingCard)
         } else if (option === '打出') {
           if (choice.canHu) return '当前可以胡，不能选择打出'
           const pendingCard = choice.pendingCard || player.pool
@@ -4160,7 +4181,7 @@ export function apply(ctx: Context, config: Config) {
       ))
       .sort((a, b) => a.groupId - b.groupId)
     if (validGroups.length === 0) return fail('没有可补杠的牌组（癞子追加后须仍为刻子/顺子/同花），癞子已放回')
-    if (validGroups.length === 1) return doLaiGang(validGroups[0])
+    // 无论可补杠牌组数量（含仅一个）都列出候选，由玩家点选/回复序号确认，不自动执行补杠
     const gLines = validGroups.map((g, i) => `${i + 1}. 牌组#${g.groupId}（${GROUP_TYPE_MAP[g.type] || g.type}x${g.cards.length}）`)
     await session.send([
       `请选择要补杠的牌组（回复序号 1-${validGroups.length}；回复 0 或「取消」取消并放回癞子）：`,
@@ -4586,7 +4607,7 @@ export function apply(ctx: Context, config: Config) {
       if (canGang) options.push('补杠')
       if (!canHu) options.push('打出')
       const optionText = options.join('、')
-      const prompt = `请选择：${optionText}，使用"双龙胡牌选择 <选项>"${canGang ? '（补杠也可直接发送「双龙补杠」）' : ''}`
+      const prompt = `请选择：${optionText}，使用"双龙胡牌选择 <选项>"${canGang ? '（补杠请点选候选项或发送「双龙补杠 <序号>」）' : ''}`
       const img = await renderTableViewImage(ctx, config, room, playerIdx, { prompt, showOps: true })
       if (img) {
         safeSendPrivateMessage(playerUid, img, ctx)
