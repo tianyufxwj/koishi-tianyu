@@ -148,6 +148,12 @@ declare module 'koishi' {
       nickname: string | null
       score: number
     }
+    shuanglong_user: {
+      qq: string
+      openid: string
+      platform: string
+      nickname: string | null
+    }
   }
 }
 
@@ -2010,6 +2016,16 @@ export function apply(ctx: Context, config: Config) {
     primary: 'qq',   // qq 为主键
     unique: ['qq'],  // qq 值唯一
   })
+  // 双龙账号表：记录真实 QQ 号、平台 openid（QQ 官方适配器等非数字 ID 平台）与昵称
+  // 同一 QQ 号可对应多条 openid 记录（换 Bot / 多平台），主键为 (qq, openid)
+  ctx.model.extend('shuanglong_user', {
+    qq: { type: 'string', length: 20 },
+    openid: { type: 'string', length: 100 },
+    platform: { type: 'string', length: 20 },
+    nickname: { type: 'string', nullable: true, length: 50 },
+  }, {
+    primary: ['qq', 'openid'],
+  })
 
   // ===================== 群聊指令 =====================
 
@@ -2280,7 +2296,9 @@ export function apply(ctx: Context, config: Config) {
   双龙胡牌选择 <选项> - 胡牌后自动回合中选择操作（胡/补杠/打出/改色/机会选择）。例：双龙胡牌选择 胡；已胡后改色：先发 双龙胡牌选择 改牌组 列出可改色的牌，再发 双龙胡牌选择 A 选牌，按提示回复序号/花色符号选新花色（可改牌组时须改牌组；不可用时自动换一张）
 
 【通用指令】
-  双龙昵称 <昵称>     - 设置排行榜显示的昵称。例：双龙昵称 张三
+  双龙注册 <昵称>     - 注册/修改账号昵称（记录 QQ 号、openid 与昵称）。例：双龙注册 张三
+  双龙绑定QQ <QQ号>   - 绑定 QQ 号（QQ 官方适配器 openid 账号使用）。例：双龙绑定QQ 123456789
+  双龙昵称 <昵称>     - 设置排行榜显示的昵称（同时写入账号表）。例：双龙昵称 张三
   双龙排行            - 查看所有玩家的累计分数排名
 
 说明：
@@ -3378,25 +3396,161 @@ export function apply(ctx: Context, config: Config) {
 
   // ===================== 通用指令 =====================
 
-  ctx.command('双龙昵称 <昵称:string>', '设置自己的昵称（用于排行榜显示）')
+  /** 查询双龙账号表（表尚未创建或查询异常时返回空数组） */
+  async function getShuanglongUsers(query: Record<string, any>): Promise<Array<{ qq: string; openid: string; platform: string; nickname: string | null }>> {
+    try { return await ctx.database.get('shuanglong_user', query) } catch { return [] }
+  }
+
+  /**
+   * 解析当前用户的统一身份：
+   * - 纯数字 userId（OneBot / 已绑定的 QQ 号）：qq = userId，openid 为空
+   * - 非数字 userId（QQ 官方适配器的 openid）：先查 shuanglong_user，再兼容旧 user_platform_map
+   */
+  async function resolveShuanglongIdentity(userId: string): Promise<{ qq: string; openid: string; nickname: string; bound: boolean }> {
+    if (/^\d+$/.test(userId)) {
+      const rows = await getShuanglongUsers({ qq: userId })
+      const nickname = rows.map(r => r.nickname).find(n => !!n) || ''
+      return { qq: userId, openid: '', nickname, bound: true }
+    }
+    const rows = await getShuanglongUsers({ openid: userId })
+    if (rows.length) {
+      const row = rows.find(r => r.qq) || rows[0]
+      return { qq: String(row.qq || ''), openid: userId, nickname: row.nickname || '', bound: !!row.qq }
+    }
+    try {
+      const maps: any[] = await (ctx.database as any).get('user_platform_map', { platform_user_id: userId })
+      const hit = maps.find((m: any) => m.qq)
+      if (hit) return { qq: String(hit.qq), openid: userId, nickname: '', bound: true }
+    } catch { /* 旧映射表不可用时忽略 */ }
+    return { qq: '', openid: userId, nickname: '', bound: false }
+  }
+
+  /** 按用户 ID 查找账号昵称：数字按 QQ 号查，非数字按 openid 查 */
+  async function lookupShuanglongNickname(uid: string): Promise<string> {
+    if (!uid) return ''
+    const rows = await getShuanglongUsers(/^\d+$/.test(uid) ? { qq: uid } : { openid: uid })
+    return rows.map(r => r.nickname).find(n => !!n) || ''
+  }
+
+  /** 写入昵称：同 QQ 号的所有账号记录昵称保持一致，并同步当前平台 ID 对应的排行榜昵称 */
+  async function saveShuanglongNickname(userId: string, platform: string, identity: { qq: string; openid: string }, nickname: string): Promise<void> {
+    const rows = await getShuanglongUsers({ qq: identity.qq })
+    const openid = identity.openid || ''
+    if (rows.some(r => r.openid === openid)) {
+      await ctx.database.set('shuanglong_user', { qq: identity.qq, openid }, { nickname, platform })
+    } else {
+      await ctx.database.create('shuanglong_user', { qq: identity.qq, openid, platform, nickname })
+    }
+    if (rows.length) {
+      await ctx.database.set('shuanglong_user', { qq: identity.qq }, { nickname })
+    }
+    const stats = await ctx.database.get('player_stats', { qq: userId })
+    if (stats.length) {
+      await ctx.database.set('player_stats', { qq: userId }, { nickname })
+    } else {
+      await ctx.database.create('player_stats', { qq: userId, nickname, score: 0 })
+    }
+  }
+
+  ctx.command('双龙注册 <昵称:string>', '注册/修改双龙账号昵称（记录 QQ 号、openid 与昵称）')
+    .action(async ({ session }, nickname) => {
+      if (!session) return '无法获取会话信息'
+      const userId = session.userId
+      if (!userId) return '无法获取用户信息'
+      const name = String(nickname ?? '').trim()
+      if (!name) return '昵称不能为空'
+      if (name.length > 30) return '昵称过长（最多 30 个字符）'
+
+      try {
+        const identity = await resolveShuanglongIdentity(userId)
+        if (!identity.bound || !identity.qq) {
+          return '检测到你尚未绑定 QQ 号，请先发送：双龙绑定QQ 你的QQ号\n绑定成功后再发送：双龙注册 昵称'
+        }
+        const hadNickname = (await getShuanglongUsers({ qq: identity.qq })).some(r => !!r.nickname)
+          || (await ctx.database.get('player_stats', { qq: userId })).some(r => !!r.nickname)
+        await saveShuanglongNickname(userId, session.platform, identity, name)
+        return hadNickname
+          ? `✅ 昵称已更新为：${name}（QQ号 ${identity.qq}）`
+          : `✅ 注册成功：${name}（QQ号 ${identity.qq}）`
+      } catch (e) {
+        logger.error('双龙注册失败', e)
+        return '注册失败，请稍后重试'
+      }
+    })
+
+  ctx.command('双龙绑定QQ <QQ号:string>', '绑定你的 QQ 号（QQ 官方适配器 openid 账号使用）')
+    .alias('双龙绑定qq')
+    .action(async ({ session }, qqArg) => {
+      if (!session) return '无法获取会话信息'
+      const userId = session.userId
+      if (!userId) return '无法获取用户信息'
+      const qqText = String(qqArg ?? '').trim()
+      if (!/^\d{5,12}$/.test(qqText)) return '请输入正确的 QQ 号（5~12 位纯数字）。例：双龙绑定QQ 123456789'
+
+      try {
+        if (/^\d+$/.test(userId)) {
+          if (userId === qqText) {
+            const rows = await getShuanglongUsers({ qq: userId })
+            if (!rows.some(r => r.openid === '')) {
+              const nick = rows.map(r => r.nickname).find(n => !!n) || ''
+              await ctx.database.create('shuanglong_user', { qq: userId, openid: '', platform: session.platform, nickname: nick })
+            }
+            return `当前账号已是 QQ 号 ${qqText} 登录，无需绑定；账号信息已记录。`
+          }
+          return `当前账号已是 QQ 号 ${userId} 登录，无需绑定，且不能绑定到其他 QQ 号。`
+        }
+
+        // 非数字用户 ID（openid）：把当前 openid 绑定到指定 QQ 号，同 QQ 可保留多条历史 openid
+        const mine = await getShuanglongUsers({ openid: userId })
+        const oldQq = mine.length ? String(mine[0].qq || '') : ''
+        if (oldQq && oldQq === qqText) {
+          await ctx.database.set('shuanglong_user', { qq: qqText, openid: userId }, { platform: session.platform })
+          return `当前账号已绑定 QQ 号 ${qqText}，无需重复绑定。`
+        }
+        const targetRows = await getShuanglongUsers({ qq: qqText })
+        const targetNick = targetRows.map(r => r.nickname).find(n => !!n) || ''
+        const oldNick = mine.map(r => r.nickname).find(n => !!n) || ''
+        const nickname = targetNick || oldNick || ''
+        for (const r of mine) {
+          try { await ctx.database.remove('shuanglong_user', { qq: r.qq, openid: userId }) } catch { /* 清理旧绑定失败不影响新绑定 */ }
+        }
+        await ctx.database.upsert('shuanglong_user', [{ qq: qqText, openid: userId, platform: session.platform, nickname }])
+        if (oldQq && oldQq !== qqText) return `✅ 已将当前账号从 QQ 号 ${oldQq} 换绑为 ${qqText}`
+        return `✅ 绑定成功：QQ 号 ${qqText}\n可继续发送「双龙注册 昵称」设置昵称。`
+      } catch (e) {
+        logger.error('双龙绑定QQ失败', e)
+        return '绑定失败，请稍后重试'
+      }
+    })
+
+  ctx.command('双龙昵称 <昵称:string>', '设置自己的昵称（同时写入双龙账号表，用于排行榜显示）')
     .action(async ({ session }, nickname) => {
       if (!session) return '无法获取会话信息'
       const userId = session.userId
       if (!userId) return '无法获取用户信息'
       if (!nickname || nickname.trim() === '') return '昵称不能为空'
+      const name = nickname.trim()
 
       try {
+        const identity = await resolveShuanglongIdentity(userId)
+        if (identity.bound && identity.qq) {
+          const existing = await ctx.database.get('player_stats', { qq: userId })
+          await saveShuanglongNickname(userId, session.platform, identity, name)
+          return existing.length > 0
+            ? `昵称已更新为：${name}`
+            : `昵称已设置为：${name}，累计分数：0`
+        }
         const existing = await ctx.database.get('player_stats', { qq: userId })
         if (existing.length > 0) {
-          await ctx.database.set('player_stats', { qq: userId }, { nickname: nickname.trim() })
-          return `昵称已更新为：${nickname.trim()}`
+          await ctx.database.set('player_stats', { qq: userId }, { nickname: name })
+          return `昵称已更新为：${name}`
         } else {
           await ctx.database.create('player_stats', {
             qq: userId,
-            nickname: nickname.trim(),
+            nickname: name,
             score: 0,
           })
-          return `昵称已设置为：${nickname.trim()}，累计分数：0`
+          return `昵称已设置为：${name}，累计分数：0`
         }
       } catch (e) {
         logger.error('昵称设置失败', e)
@@ -3412,11 +3566,12 @@ export function apply(ctx: Context, config: Config) {
 
         const lines: string[] = []
         lines.push('===== 双龙牌排行榜 =====')
-        records.forEach((record, index) => {
+        for (let index = 0; index < records.length; index++) {
+          const record = records[index]
           const rank = index + 1
-          const displayName = record.nickname || record.qq
+          const displayName = record.nickname || (await lookupShuanglongNickname(record.qq)) || record.qq
           lines.push(`${rank}. ${displayName}  ${formatScore(record.score)}`)
-        })
+        }
         return lines.join('\n')
       } catch (e) {
         logger.error('排行榜查询失败', e)
