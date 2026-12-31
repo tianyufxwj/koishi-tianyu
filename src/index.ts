@@ -93,6 +93,8 @@ import {
   type TableActionView,
   type TableCardView,
   type TableChanceView,
+  type TableChoiceItemView,
+  type TableChoicePanelView,
   type TableGroupView,
   type TableSeatView,
   type TableTingView,
@@ -202,7 +204,9 @@ interface Room {
     }>
   } | null
   isSingleMode: boolean  // 是否为单人模式
-  aiLevel: 'easy' | 'advanced'  // 单人模式 AI 等级（easy=摸啥打啥不胡；advanced=尽力胡、不计分）
+  aiLevel: 'easy' | 'advanced'  // 单人模式 AI 等级（easy=摸啥打啥不胡；advanced=尽力胡、计本局分不入排行榜）
+  /** 正在结算或已结束（结算中/结束后为 true）：阻止并发的旧回合链继续推牌桌、重复推进或重复结算；下一局开始时清除 */
+  ending?: boolean
   /** 最近一次胡牌信息（单局结束后用于渲染终局排行结算图片：胡牌者/倍率/番型名/胡的牌） */
   lastHuInfo?: {
     playerIdx: number
@@ -760,6 +764,40 @@ function formatColorSuitOptionLines(opts: ColorSuitOption[]): string[] {
   return opts.map((opt, i) => `${i + 1}. 改为 ${opt.cardLabel}（${opt.resultLabel}${opt.improved ? ' ★' : ''}）`)
 }
 
+/** 已胡自动回合改色：构造「按字母选要改色的牌组牌」可点击面板 */
+function buildHuColorPickPanel(choices: ColorGroupCardChoice[]): TableChoicePanelView {
+  const listed = choices.slice(0, HUICOLOR_LETTERS.length)
+  return {
+    title: '已胡自动回合 · 选择要改色的牌组牌',
+    guard: 'huColorChoice',
+    items: [
+      ...listed.map((ch, i) => ({
+        label: `${HUICOLOR_LETTERS[i]}. ${formatColorGroupCardChoice(ch)}`,
+        sub: ch.suitOptions.length ? `可选 ${ch.suitOptions.length} 种新花色` : undefined,
+        cmd: `双龙胡牌选择 ${HUICOLOR_LETTERS[i]}`,
+      })),
+      { label: '重看列表', sub: '刷新可选牌组牌', cmd: '双龙胡牌选择 改牌组' },
+    ],
+  }
+}
+
+/** 已胡自动回合改色：构造「选新花色」可点击面板 */
+function buildHuColorSuitPanel(ch: ColorGroupCardChoice): TableChoicePanelView {
+  const lines = formatColorSuitOptionLines(ch.suitOptions)
+  return {
+    title: `已胡自动回合 · 将 ${formatColorGroupCardChoice(ch)} 改为哪个花色`,
+    guard: 'huColorChoice',
+    items: [
+      ...ch.suitOptions.map((opt, i) => ({
+        label: lines[i].replace(/^\d+\.\s*/, ''),
+        sub: opt.improved ? '★ 提升牌组类型' : '保持牌组类型',
+        cmd: `双龙胡牌选择 ${i + 1}`,
+      })),
+      { label: '重新选牌', sub: '返回牌组牌列表', cmd: '双龙胡牌选择 改牌组' },
+    ],
+  }
+}
+
 /** 单张候选牌展示：♠7[12] */
 function formatCandidateCard(c: GameCard): string {
   return `${formatCardShort(c)}[${c.uid}]`
@@ -1263,6 +1301,8 @@ function buildTableActionButtons(room: Room, playerIdx: number, game: ShuangLong
   const selfP = game.players[playerIdx]
   const uid = room.players[playerIdx]
   const isHuConfirm = !!uid && room.pendingHuConfirmUid === uid
+  const hp = room.huPlayerPendingChoice
+  const huChoiceActive = !!hp && hp.type === 'huGang' && hp.playerUid === uid
   for (const raw of ops) {
     const op = (raw || '').trim()
     if (!op) continue
@@ -1270,33 +1310,32 @@ function buildTableActionButtons(room: Room, playerIdx: number, game: ShuangLong
     if (huM) {
       const multi = Number(huM[1])
       const sub = `${formatMultiShort(multi)}倍`
-      if (isHuConfirm) buttons.push({ label: '自摸', sub, tone: 'white' })
-      else buttons.push({ label: '胡', sub, tone: 'orange' })
+      if (isHuConfirm) buttons.push({ label: '自摸', sub, tone: 'white', cmd: '双龙胡' })
+      else buttons.push({ label: '胡', sub, tone: 'orange', cmd: '双龙胡' })
       continue
     }
-    if (op === '自摸') { buttons.push({ label: '自摸', tone: 'white' }); continue }
+    if (op === '自摸') { buttons.push({ label: '自摸', tone: 'white', cmd: '双龙胡' }); continue }
     if (op === '胡') {
       // 胡牌自动回合（胡/补杠选择）：真实对局为白色发光「自摸 ×倍率」
-      const hp = room.huPlayerPendingChoice
-      if (hp && hp.type === 'huGang' && hp.playerUid === uid && hp.canHu) {
+      if (huChoiceActive && hp.canHu) {
         let sub: string | undefined
         try {
           const huRes = checkPlayerHu(game, playerIdx, false)
           if (huRes.canHu && huRes.maxMulti) sub = `${formatMultiShort(huRes.maxMulti)}倍`
         } catch { /* 忽略倍率推算异常，仅展示按钮 */ }
-        buttons.push({ label: '自摸', sub, tone: 'white' })
+        buttons.push({ label: '自摸', sub, tone: 'white', cmd: '双龙胡牌选择 胡' })
       } else {
-        buttons.push({ label: '胡', tone: 'orange' })
+        buttons.push({ label: '胡', tone: 'orange', cmd: '双龙胡' })
       }
       continue
     }
-    if (op === '过') { buttons.push({ label: '过', tone: 'blue' }); continue }
-    if (op === '补杠') { buttons.push({ label: '补杠', tone: 'orange' }); continue }
-    if (op === '暗杠') { buttons.push({ label: '暗杠', tone: 'orange' }); continue }
-    if (op === '明杠') { buttons.push({ label: '杠', sub: '明杠', tone: 'orange' }); continue }
-    if (op === '碰') { buttons.push({ label: '碰', tone: 'orange' }); continue }
-    if (op === '吃') { buttons.push({ label: '吃', tone: 'purple' }); continue }
-    if (op === '打出') { buttons.push({ label: '打出', tone: 'blue' }); continue }
+    if (op === '过') { buttons.push({ label: '过', tone: 'blue', cmd: '双龙过' }); continue }
+    if (op === '补杠') { buttons.push({ label: '补杠', tone: 'orange', cmd: huChoiceActive ? '双龙胡牌选择 补杠' : '双龙补杠' }); continue }
+    if (op === '暗杠') { buttons.push({ label: '暗杠', tone: 'orange', cmd: '双龙暗杠' }); continue }
+    if (op === '明杠') { buttons.push({ label: '杠', sub: '明杠', tone: 'orange', cmd: '双龙明杠' }); continue }
+    if (op === '碰') { buttons.push({ label: '碰', tone: 'orange', cmd: '双龙碰' }); continue }
+    if (op === '吃') { buttons.push({ label: '吃', tone: 'purple', cmd: '双龙吃' }); continue }
+    if (op === '打出') { buttons.push({ label: '打出', tone: 'blue', cmd: huChoiceActive ? '双龙胡牌选择 打出' : '双龙出牌' }); continue }
   }
   let multiTag: string | undefined
   if (ops.includes('补杠')) {
@@ -1397,20 +1436,28 @@ function buildTableViewModel(room: Room, playerIdx: number, config: Config, opts
     && !hp0(room, playerIdx)
   if (selfTurnReady) {
     const extra: TableActionView[] = []
-    const hasLai = selfPlayer.hand.some(c => c.func === 'lai') || selfPlayer.pool?.func === 'lai'
-    const hasChange = selfPlayer.hand.some(c => c.func === 'changeColor') || selfPlayer.pool?.func === 'changeColor'
-    if (hasLai) {
+    const laiCard = [...selfPlayer.hand, selfPlayer.pool].find(c => c && c.func === 'lai')
+    const changeCard = [...selfPlayer.hand, selfPlayer.pool].find(c => c && c.func === 'changeColor')
+    const cmdOf = (card: any) => card && card.uid !== undefined ? `双龙出牌 ${card.uid}` : undefined
+    if (laiCard) {
       if (!game.firstHuOccurred && selfPlayer.hand.some(c => isNormalGameCard(c))) {
-        extra.push({ label: '复制', tone: 'orange' })
+        extra.push({ label: '复制', tone: 'orange', cmd: cmdOf(laiCard) })
       }
-      extra.push({ label: '换', sub: '换一张', tone: 'blue' })
+      extra.push({ label: '换', sub: '换一张', tone: 'blue', cmd: cmdOf(laiCard) })
     }
-    if (hasChange) extra.push({ label: '改', sub: '改花色', tone: 'purple' })
+    if (changeCard) extra.push({ label: '改', sub: '改花色', tone: 'purple', cmd: cmdOf(changeCard) })
     if (extra.length) actionButtons = [...extra, ...baseButtons]
   }
 
   // 机会牌选牌页（功能牌交互：请选择你想要的牌）
   let chance: TableChanceView | undefined = opts.chanceView
+  if (!chance) {
+    const cv = chanceViews.get(room.players[playerIdx])
+    if (cv) {
+      if (cv.roomId === room.roomId) chance = cv.view
+      else chanceViews.delete(room.players[playerIdx])
+    }
+  }
   const hp = room.huPlayerPendingChoice
   if (!chance && hp && hp.type === 'chance' && hp.playerUid === room.players[playerIdx] && hp.candidates && hp.candidates.length) {
     chance = {
@@ -1424,6 +1471,67 @@ function buildTableViewModel(room: Room, playerIdx: number, config: Config, opts
         huMulti: cd.huResult?.maxMulti,
       })),
       pendingText: '使用机会牌选牌中…',
+      cmdPrefix: '双龙胡牌选择 ',
+    }
+  }
+
+  // 多选候选操作面板：吃/碰/明杠/暗杠/补杠存在多个候选时，直接列出可点击选项
+  let choicePanel: TableChoicePanelView | undefined
+  if (opts.showOps !== false) {
+    const selfUid = room.players[playerIdx]
+    const items: TableChoiceItemView[] = []
+    const pushCandidates = (label: string, cmd: string, subs: string[]) => {
+      if (subs.length <= 1) return
+      subs.forEach((sub, i) => items.push({ label: `${label} ${i + 1}`, sub, cmd: `${cmd} ${i + 1}` }))
+    }
+    const isResponding = !!room.pendingCandidateUids && room.pendingCandidateUids.includes(selfUid)
+    const respCard = game.huPendingCard || game.lastDiscardedCard
+    if (isResponding && respCard && !selfPlayer.isHu) {
+      const withOut = (cards: GameCard[], typeLabel: string) => `${cards.map(formatCardShort).join(' ')} + ${formatCardShort(respCard)}（${typeLabel}）`
+      if (ops.includes('碰')) pushCandidates('碰牌', '双龙碰', buildPengCandidates(selfPlayer.hand, respCard).map(c => withOut(c.cards, c.typeLabel)))
+      if (ops.includes('吃')) pushCandidates('吃牌', '双龙吃', buildChiCandidates(selfPlayer.hand, respCard).map(c => withOut(c.cards, c.typeLabel)))
+      if (ops.includes('明杠')) pushCandidates('明杠', '双龙明杠', buildMingGangCandidates(selfPlayer.hand, respCard).map(c => withOut(c.cards, c.typeLabel)))
+    } else if (selfTurnReady) {
+      if (ops.includes('暗杠')) pushCandidates('暗杠', '双龙暗杠', buildAnGangCandidates(selfPlayer).map(c => `${c.cards.map(formatCardShort).join(' ')}（${c.typeLabel}）`))
+      if (ops.includes('补杠')) pushCandidates('补杠', '双龙补杠', buildAddGangCandidates(selfPlayer).map(c => `牌组#${c.groupId}（${c.currentLabel}）+ ${c.fromPool ? '摸牌区' : '手牌'} ${formatCardShort(c.card)} → ${c.resultLabel}`))
+    } else {
+      const hpChoice = room.huPlayerPendingChoice
+      if (hpChoice && hpChoice.type === 'huGang' && hpChoice.canGang && hpChoice.playerUid === selfUid && hpChoice.pendingCard) {
+        const pc = hpChoice.pendingCard
+        const groups = selfPlayer.groups.filter(g => g.cards.length < 10
+          && (isKeziCards([...g.cards, pc]) || isShunziCards([...g.cards, pc]) || isTonghuaCards([...g.cards, pc])))
+        if (groups.length > 1) {
+          groups.forEach((g, i) => items.push({
+            label: `补杠 ${i + 1}`,
+            sub: `牌组#${g.groupId}（${GROUP_TYPE_MAP[g.type] || g.type}x${g.cards.length}）+ ${formatCardShort(pc)}`,
+            cmd: `双龙补杠 ${i + 1}`,
+          }))
+        }
+      }
+    }
+    if (items.length) {
+      // 玩家已针对同一组候选点过「放弃」时不再重复弹出，等状态变化（候选签名变化）后恢复
+      const sig = items.map(it => it.cmd).join('|')
+      autoPanelSignatures.set(selfUid, { roomId: room.roomId, sig })
+      const dismissed = autoPanelDismiss.get(selfUid)
+      const skipped = !!dismissed && dismissed.roomId === room.roomId && dismissed.sig === sig
+      if (!skipped) {
+        // 放弃入口：收起多选候选面板，回到等待操作状态（不改变当前对局状态，也不等同过）
+        items.push({ label: '放弃', sub: '收起多选面板，返回操作选择', cmd: '双龙放弃' })
+        choicePanel = { title: '请选择操作（点击下方选项）', items }
+      }
+    }
+  }
+
+  // 网页端分步选择面板：状态仍匹配时优先覆盖自动多选面板，点击即可完成选择
+  const panelEntry = choicePanels.get(room.players[playerIdx])
+  if (panelEntry) {
+    const guardOk = !panelEntry.panel.guard || panelEntry.panel.guard !== 'huColorChoice'
+      || (room.huPlayerPendingChoice?.type === 'changeColor' && room.huPlayerPendingChoice.playerUid === room.players[playerIdx])
+    if (panelEntry.roomId !== room.roomId || !guardOk) {
+      choicePanels.delete(room.players[playerIdx])
+    } else if (panelEntry.panel.items.length) {
+      choicePanel = panelEntry.panel
     }
   }
 
@@ -1454,6 +1562,7 @@ function buildTableViewModel(room: Room, playerIdx: number, config: Config, opts
     actionButtons,
     multiTag,
     chance,
+    choicePanel,
   }
 }
 
@@ -1474,7 +1583,16 @@ function getPuppeteerService(ctx: Context): { render: (html: string, callback?: 
  * 否则返回 null，由调用方回退为原文字视图（任何渲染异常都不会影响对局流程）。
  */
 async function renderTableViewImage(ctx: Context, config: Config, room: Room, playerIdx: number, opts: TableRenderOpts = {}): Promise<string | null> {
-  if (!config || !config.imageView || !room.game) return null
+  if (!config || !config.imageView || !room.game || room.ending) return null
+  const model = buildTableViewModel(room, playerIdx, config, opts)
+  const html = buildTableViewHTML(model)
+  // 网页端直接取得可点击牌桌 HTML，不依赖 puppeteer 渲染是否成功或耗时
+  if (boardSink) {
+    try {
+      const uid = room.players[playerIdx]
+      if (uid) pushStageHtml(uid, html)
+    } catch { /* 网页推送异常不影响对局与图片模式 */ }
+  }
   const puppeteer = getPuppeteerService(ctx)
   if (!puppeteer) {
     ctx.logger('shuanglong').warn('已开启牌局图片模式，但未检测到 puppeteer 服务，自动回退文字视图')
@@ -1482,8 +1600,6 @@ async function renderTableViewImage(ctx: Context, config: Config, room: Room, pl
   }
   const start = Date.now()
   try {
-    const model = buildTableViewModel(room, playerIdx, config, opts)
-    const html = buildTableViewHTML(model)
     const img = await puppeteer.render(html, async (page: any, next: any) => {
       try {
         await page.setViewport({ width: 1260, height: 1500, deviceScaleFactor: 1 })
@@ -1492,6 +1608,7 @@ async function renderTableViewImage(ctx: Context, config: Config, room: Room, pl
       return next(handle || undefined)
     })
     if (typeof img === 'string' && img.includes('<img')) {
+      lastBoardRenderAt = Date.now()
       ctx.logger('shuanglong').debug(`牌局图片渲染完成（${Date.now() - start}ms）`)
       return img
     }
@@ -1688,7 +1805,7 @@ function buildGameEndView(room: Room): GameEndViewModel | null {
   const groups = (selfPlayer?.groups || []).map(buildTableGroupView)
   const winCards = lastHu && lastHu.winCard ? [cardToTableView(lastHu.winCard)] : []
   const modeNote = room.isSingleMode
-    ? (room.aiLevel === 'advanced' ? '高级模式不计分' : '单人模式不计分')
+    ? (room.aiLevel === 'advanced' ? '高级模式 · 仅本局计分，不计入排行榜' : '单人模式 · 仅本局计分，不计入排行榜')
     : undefined
   return {
     roomId: room.roomId,
@@ -1698,7 +1815,7 @@ function buildGameEndView(room: Room): GameEndViewModel | null {
     groups,
     multiText: lastHu && lastHu.multi ? `${formatMultiShort(lastHu.multi)}倍` : undefined,
     fanTags: lastHu ? lastHu.names : [],
-    note: lastHu ? undefined : '牌库已空 · 本局无胡牌',
+    note: lastHu ? undefined : '牌库已空 · 本局无胡牌，不产生分数',
     modeNote,
   }
 }
@@ -1759,10 +1876,261 @@ export const using = ['database'] as const
 
 /** 当前生效配置（endGame 等模块级函数渲染终局结算图片时需要判断 imageView 开关） */
 let activeConfig: Config | null = null
+/** 最近一次牌桌图片渲染时间（网页适配器据此区分牌桌推送与其他独立图片） */
+let lastBoardRenderAt = 0
+/** 网页交互牌桌直推回调：绕过 puppeteer，HTML 生成后立即发给对应玩家 */
+let boardSink: ((qq: string, html: string) => void) | null = null
+/** AI 回合之间的间隔（毫秒）：避免 AI 连续瞬间摸打，让出牌节奏可读 */
+const AI_TURN_DELAY_MS = 1000
+/** 已胡玩家自动摸打间隔（毫秒）：与 AI 回合一致，留出 1 秒节奏 */
+const HU_AUTO_DELAY_MS = 1000
+/** 大番静态特效在舞台上的停留时长（毫秒），期间后续牌桌/结算推送暂存，结束后补发最新一张 */
+const BIG_FAN_EFFECT_HOLD_MS = 3000
+/** 舞台占屏（大番特效）期间的推送暂存：key = 玩家 QQ */
+const stageHolds = new Map<string, { until: number; timer: ReturnType<typeof setTimeout>; pending: string | null; room: Room }>()
+
+function sleep(ms: number): Promise<void> {
+  return new Promise(resolve => setTimeout(resolve, ms))
+}
+
+function clearStageHold(qq: string): void {
+  const h = stageHolds.get(qq)
+  if (!h) return
+  clearTimeout(h.timer)
+  stageHolds.delete(qq)
+}
+
+function clearRoomStageHolds(room: Room): void {
+  for (const uid of room.players) clearStageHold(uid)
+}
+
+function rawStageSend(qq: string, html: string): void {
+  if (!boardSink) return
+  try { boardSink(qq, html) } catch { /* 单个玩家推送失败不影响其他玩家 */ }
+}
+
+/** 舞台推送统一入口：大番特效占屏期间暂存最新画面，特效结束后补发 */
+function pushStageHtml(qq: string, html: string): void {
+  const hold = stageHolds.get(qq)
+  if (hold) {
+    hold.pending = html
+    return
+  }
+  rawStageSend(qq, html)
+}
+
+/** 大番静态特效：构造居中显示在 1200×700 舞台 iframe 里的 HTML */
+function buildBigFanStageHtml(fans: BigFanEffectItem[], caster?: string): string {
+  const html = buildBigFanEffectHTML({ fans, caster })
+  const css = '<style>html,body{margin:0;height:100%;background:#04060c;overflow:hidden;}body{display:flex;align-items:center;justify-content:center;}</style>'
+  return html.includes('</head>') ? html.replace('</head>', css + '</head>') : css + html
+}
+
+/** 把大番静态特效投到房间内每位真人玩家的舞台上，并在停留结束后恢复牌桌/结算画面 */
+function pushBigFanEffectStage(room: Room, fans: BigFanEffectItem[], caster?: string): void {
+  if (!boardSink || !fans.length) return
+  const html = buildBigFanStageHtml(fans, caster)
+  for (const uid of room.players) {
+    if (isAiUid(uid)) continue
+    clearStageHold(uid)
+    const timer = setTimeout(() => {
+      const h = stageHolds.get(uid)
+      if (!h || h.timer !== timer) return
+      stageHolds.delete(uid)
+      if (userToRoom.get(uid) !== room) return
+      if (h.pending) rawStageSend(uid, h.pending)
+      else if (room.game && !room.ending) pushInteractiveBoard(uid)
+    }, BIG_FAN_EFFECT_HOLD_MS)
+    stageHolds.set(uid, { until: Date.now() + BIG_FAN_EFFECT_HOLD_MS, timer, pending: null, room })
+    rawStageSend(uid, html)
+  }
+}
+/** 房间状态变更通知（网页端据此刷新大厅/等待房间界面） */
+let roomNotify: (() => void) | null = null
+/** 各房间最近一次终局结算画面 HTML（供网页端刷新/重连时回放，下一局开始时清除） */
+const lastGameEnds = new Map<number, { html: string; at: number }>()
+
+/** 房间公共状态快照（供网页端等待界面/大厅渲染） */
+export interface RoomSnapshotPlayer { qq: string; isOwner: boolean }
+export interface RoomSnapshot {
+  guildId: string
+  roomId: number
+  owner: string
+  mode: 'withColor' | 'noColor'
+  status: 'waiting' | 'playing'
+  players: RoomSnapshotPlayer[]
+  humanCount: number
+  capacity: number
+  isSingleMode: boolean
+  aiLevel: 'easy' | 'advanced'
+}
+
+function buildRoomSnapshot(room: Room): RoomSnapshot {
+  const humans = room.players.filter(uid => !isAiUid(uid))
+  return {
+    guildId: room.guildId,
+    roomId: room.roomId,
+    owner: room.owner,
+    mode: room.mode,
+    status: room.status,
+    players: humans.map(qq => ({ qq, isOwner: qq === room.owner })),
+    humanCount: humans.length,
+    capacity: 4,
+    isSingleMode: room.isSingleMode,
+    aiLevel: room.aiLevel,
+  }
+}
+
+function notifyRoomChanged(): void {
+  try { roomNotify?.() } catch { /* 网页推送异常不影响对局 */ }
+}
+
+/** 把终局结算画面直推给网页端每位真人玩家（图片/文字广播保持原样） */
+function pushGameEndStage(room: Room, view: GameEndViewModel): void {
+  try {
+    const html = buildGameEndHTML(view)
+    lastGameEnds.set(room.roomId, { html, at: Date.now() })
+    if (!boardSink) return
+    for (const uid of room.players) {
+      if (isAiUid(uid)) continue
+      pushStageHtml(uid, html)
+    }
+  } catch { /* 结算画面推送失败不影响结算流程 */ }
+}
+
+/** 按房间号取当前等待状态与最近一次结算画面（刷新/重连回放） */
+function getWaitingStageInfo(guildId: string): { snapshot: RoomSnapshot; gameEndHtml: string | null } | null {
+  const room = guildToRoom.get(guildId)
+  if (!room) return null
+  return {
+    snapshot: buildRoomSnapshot(room),
+    gameEndHtml: room.status === 'waiting' ? (lastGameEnds.get(room.roomId)?.html ?? null) : null,
+  }
+}
+
+/**
+ * 网页端「分步选择」的可点击面板状态（key = 玩家 QQ）。
+ * 与自动生成的吃碰杠多选面板同源，统一由 buildTableViewModel 合并进牌桌 HTML。
+ */
+interface ChoicePanelEntry { roomId: number; panel: TableChoicePanelView }
+const choicePanels = new Map<string, ChoicePanelEntry>()
+
+/** 网页端「功能牌使用页」持久化视图（key = 玩家 QQ）：任何牌桌推送都会带上，避免被后续消息覆盖 */
+interface ChanceViewEntry { roomId: number; view: TableChanceView }
+const chanceViews = new Map<string, ChanceViewEntry>()
+
+/** 自动多选面板（吃/碰/明杠/暗杠/补杠）最近一次候选签名与玩家点过放弃的签名 */
+interface AutoPanelSig { roomId: number; sig: string }
+const autoPanelSignatures = new Map<string, AutoPanelSig>()
+const autoPanelDismiss = new Map<string, AutoPanelSig>()
+
+/** 玩家发出新指令后清除放弃记录，让多选面板按最新状态重新评估 */
+function clearAutoPanelDismiss(qq: string): void {
+  if (!autoPanelDismiss.delete(qq)) return
+  pushInteractiveBoard(qq)
+}
+
+/** 设置或清除某玩家的功能牌使用页；变更后立即刷新牌桌 */
+function setChanceView(qq: string, view: TableChanceView | null): void {
+  const room = userToRoom.get(qq)
+  if (!view) chanceViews.delete(qq)
+  else chanceViews.set(qq, { roomId: room?.roomId ?? -1, view })
+  pushInteractiveBoard(qq)
+}
+
+/** 立即向某玩家推送当前视角的可点击牌桌（含已设置的分步面板） */
+function pushInteractiveBoard(qq: string): void {
+  if (!boardSink || !activeConfig) return
+  try {
+    const room = userToRoom.get(qq)
+    if (!room || !room.game || room.ending) return
+    const playerIdx = getPlayerIdx(room, qq)
+    if (playerIdx === -1) return
+    const model = buildTableViewModel(room, playerIdx, activeConfig, { showOps: true })
+    pushStageHtml(qq, buildTableViewHTML(model))
+  } catch { /* 网页推送异常不影响对局流程 */ }
+}
+
+/** 设置或清除某玩家的分步选择面板，并立即刷新牌桌；null / 空选项表示清除 */
+function setChoicePanel(qq: string, panel: TableChoicePanelView | null): void {
+  const room = userToRoom.get(qq)
+  if (!panel || !panel.items.length) {
+    choicePanels.delete(qq)
+  } else {
+    choicePanels.set(qq, { roomId: room?.roomId ?? -1, panel })
+  }
+  pushInteractiveBoard(qq)
+}
+
+/**
+ * 网页端分步选择：展示可点击面板后等待玩家点击。
+ * 点击产生的文本与手动输入完全等价（session.prompt 仍由下一条消息消费），
+ * 保证 QQ 端原有文字流程不变，网页端则全程无需打字。
+ */
+async function promptChoice(session: Session, qq: string, panel: TableChoicePanelView | null): Promise<string | null> {
+  if (panel) setChoicePanel(qq, panel)
+  try {
+    const input = await session.prompt(60000)
+    const text = String(input ?? '').trim()
+    return text || null
+  } finally {
+    if (panel) setChoicePanel(qq, null)
+  }
+}
+
+/** 构造分步面板项：统一带「取消并放回」兜底选项 */
+function choiceItems(labels: Array<{ label: string; sub?: string; cmd: string }>, cancelCmd = '0'): TableChoiceItemView[] {
+  const items = labels.map(it => ({ label: it.label, sub: it.sub, cmd: it.cmd }))
+  items.push({ label: '取消并放回', sub: '放弃本次操作，功能牌退回', cmd: cancelCmd })
+  return items
+}
 
 export function apply(ctx: Context, config: Config) {
   activeConfig = config
   const logger = ctx.logger('shuanglong')
+
+  // 只读服务：供网页交互牌桌获取某个玩家当前视角的牌桌页面（与图片模式同一套 HTML）
+  const disposeTableView = ctx.root.set('shuanglong.tableView', {
+    get lastBoardRenderAt() { return lastBoardRenderAt },
+    isStageHolding(qq: string): boolean {
+      return stageHolds.has(qq)
+    },
+    registerBoardSink(cb: ((qq: string, html: string) => void) | null): void {
+      boardSink = cb
+    },
+    registerRoomNotify(cb: (() => void) | null): void {
+      roomNotify = cb
+    },
+    getRoomSnapshot(guildId: string): RoomSnapshot | null {
+      const room = guildToRoom.get(guildId)
+      return room ? buildRoomSnapshot(room) : null
+    },
+    getWaitingStageInfo(guildId: string): { snapshot: RoomSnapshot; gameEndHtml: string | null } | null {
+      return getWaitingStageInfo(guildId)
+    },
+    getGuildIdOfUser(qq: string): string | null {
+      const room = userToRoom.get(qq)
+      return room ? room.guildId : null
+    },
+    clearAutoPanelDismiss(qq: string): void {
+      clearAutoPanelDismiss(qq)
+    },
+    getTableViewHtml(qq: string): { html: string; prompt?: string } | null {
+      const room = userToRoom.get(qq)
+      if (!room || !room.game || room.ending) return null
+      const playerIdx = getPlayerIdx(room, qq)
+      if (playerIdx === -1) return null
+      const model = buildTableViewModel(room, playerIdx, config, { showOps: true })
+      return { html: buildTableViewHTML(model), prompt: model.prompt }
+    },
+  })
+  ctx.on('dispose', () => {
+    disposeTableView()
+    ctx.root.set('shuanglong.tableView', undefined)
+    boardSink = null
+    roomNotify = null
+    lastGameEnds.clear()
+  })
 
   // 记录最近会话（被动回复窗口），用于 QQ 适配器下的可靠私聊/群聊推送
   ctx.middleware((session, next) => {
@@ -1782,8 +2150,8 @@ export function apply(ctx: Context, config: Config) {
 
   // ===================== 群聊指令 =====================
 
-  ctx.command('双龙开房 [模式:boolean]', '创建本群房间，模式true=改色，false=无改色')
-    .action(async ({ session }, mode = true) => {
+  ctx.command('双龙开房 [模式:string]', '创建本群房间，默认改色房；传 无改色 / false / 0 创建无改色房')
+    .action(async ({ session }, mode) => {
       if (!session) return '无法获取会话信息'
       const guildId = session.guildId
       if (!guildId) return '请在群聊中使用此指令'
@@ -1792,9 +2160,14 @@ export function apply(ctx: Context, config: Config) {
       if (guildToRoom.has(guildId)) return '本群已有房间，请先解散或退出'
       if (isUserInRoom(userId)) return '您已在其他房间中，不能重复创建'
 
-      const room = createRoomRecord(guildId, session.platform, userId, mode ? 'withColor' : 'noColor')
+      // 兼容旧的布尔写法（true/1/改色 为改色房；false/0/无改色 为无改色房），缺省仍为改色房
+      const rawMode = String(mode ?? '').trim().toLowerCase()
+      const noColor = rawMode === 'false' || rawMode === '0' || rawMode === '无改色' || rawMode === 'no' || rawMode === 'nocolor' || rawMode === 'no-color'
+      const withColor = !noColor
+      const room = createRoomRecord(guildId, session.platform, userId, withColor ? 'withColor' : 'noColor')
+      notifyRoomChanged()
 
-      return `房间已创建，房间号 ${room.roomId}，模式 ${mode ? '改色' : '无改色'}，房主 ${userId}\n当前人数 1/4，等待其他玩家加入。`
+      return `房间已创建，房间号 ${room.roomId}，模式 ${withColor ? '改色' : '无改色'}，房主 ${userId}\n当前人数 1/4，等待其他玩家加入。`
     })
 
   ctx.command('双龙加入 <房间号:number>', '加入指定房间')
@@ -1816,6 +2189,7 @@ export function apply(ctx: Context, config: Config) {
       } else {
         await broadcastRoomMessage(room, ctx, msg)
       }
+      notifyRoomChanged()
       return
     })
 
@@ -1842,6 +2216,7 @@ export function apply(ctx: Context, config: Config) {
       guildToRoom.delete(room.guildId)
       rooms.delete(roomId)
       await broadcastRoomMessage(room, ctx, `房间 ${roomId} 已解散`)
+      notifyRoomChanged()
       return
     })
 
@@ -1860,6 +2235,7 @@ export function apply(ctx: Context, config: Config) {
         rooms.delete(roomId)
         userToRoom.delete(userId)
         await broadcastRoomMessage(room, ctx, `房间 ${roomId} 已解散（最后一人退出）`)
+        notifyRoomChanged()
         return '您已退出，房间已解散'
       }
       const idx = room.players.indexOf(userId)
@@ -1870,6 +2246,7 @@ export function apply(ctx: Context, config: Config) {
         await broadcastRoomMessage(room, ctx, `房主 ${userId} 退出，新房主为 ${room.owner}`)
       }
       await broadcastRoomMessage(room, ctx, `玩家 ${userId} 退出房间，当前人数 ${room.players.length}/4`)
+      notifyRoomChanged()
       return
     })
 
@@ -1949,17 +2326,21 @@ export function apply(ctx: Context, config: Config) {
       const game = createShuangLongGame(fanConfig)
       room.game = game
       room.status = 'playing'
+      room.ending = false
       room.scores = [0, 0, 0, 0]
       room.lastHuInfo = undefined
       room.isSingleMode = isSingleMode
       room.aiLevel = isAdvancedAI ? 'advanced' : 'easy'
       clearPendingState(room)
+      lastGameEnds.delete(room.roomId)
+      clearRoomStageHolds(room)
+      notifyRoomChanged()
 
       const order = room.players.map((uid, idx) => `玩家${idx}(${uid})`)
       const colorTag = room.mode === 'withColor' ? '改色' : '无改色'
       const modeLabel = isAdvancedAI
-        ? `（单人高级模式 · AI 尽力胡 · 不计分 · ${colorTag}）`
-        : (isSingleMode ? `（单人模式 · AI 代玩其余三家 · 不计分 · ${colorTag}）` : '')
+        ? `（单人高级模式 · AI 尽力胡 · 本局计分不入排行榜 · ${colorTag}）`
+        : (isSingleMode ? `（单人模式 · AI 代玩其余三家 · 本局计分不入排行榜 · ${colorTag}）` : '')
       await broadcastRoomMessage(room, ctx,
         `对局开始！${modeLabel}\n出牌顺序：${order.join(' -> ')}`
       )
@@ -1977,10 +2358,14 @@ export function apply(ctx: Context, config: Config) {
       if (!session.userId) return '无法获取用户信息'
       if (!isAdmin(session.userId, config)) return '权限不足'
       for (const room of rooms.values()) {
+        room.ending = true   // 让仍在执行的旧回合链尽快退出
+        clearRoomStageHolds(room)
         for (const uid of room.players) userToRoom.delete(uid)
         guildToRoom.delete(room.guildId)
       }
       rooms.clear()
+      lastGameEnds.clear()
+      notifyRoomChanged()
       return '所有数据已清空'
     })
 
@@ -2012,8 +2397,8 @@ export function apply(ctx: Context, config: Config) {
   双龙房间            - 查看本群房间信息
   双龙解散 <房间号>    - 解散房间（仅房主）。例：双龙解散 1001
   双龙退出 <房间号>    - 退出房间。例：双龙退出 1001
-  双龙开始 [模式] [颜色] - 开始对局。单人模式无需开房：直接"双龙开始 单人"即自动建房开局（AI代玩其余三家，AI摸啥打啥不胡，不计分；默认无改色），可追加 改色/无改色 指定颜色，例："双龙开始 单人 改色"；
-                         若为"单人高级"则AI尽力胡、不计分（不计入排行榜），起胡倍率与普通模式相同（须凑够番型门槛才会胡），例："双龙开始 单人高级 改色"。多人对局不加参数默认4人，需先开房凑满4人（颜色由房间决定，不支持颜色参数）。
+  双龙开始 [模式] [颜色] - 开始对局。单人模式无需开房：直接"双龙开始 单人"即自动建房开局（AI代玩其余三家，AI摸啥打啥不胡，本局照常计分但不入排行榜；默认无改色），可追加 改色/无改色 指定颜色，例："双龙开始 单人 改色"；
+                         若为"单人高级"则AI尽力胡、本局照常计分但不入排行榜，起胡倍率与普通模式相同（须凑够番型门槛才会胡），例："双龙开始 单人高级 改色"。多人对局不加参数默认4人，需先开房凑满4人（颜色由房间决定，不支持颜色参数）。
   双龙重置            - 管理员清空所有数据
   双龙番型            - 查看所有番型列表
   双龙番型明细        - 查看当前听牌的具体番型明细（图片模式渲染为番型面板图）
@@ -2051,8 +2436,8 @@ export function apply(ctx: Context, config: Config) {
   · 已胡后禁止暗杠、只允许补杠：自动摸打回合摸到可补杠的牌时可直接发送 双龙补杠（或 双龙补杠 <序号> 指定牌组），等同「双龙胡牌选择 补杠」。
   · 也可继续用 手牌uids 写法直接指定；源uid可省略，默认取最近打出的牌。
   · 牌桌图片中每个牌组标题前的 #数字 即牌组id（如 #1 同花顺x6），手牌/摸牌区牌面左上角小字为牌uid。
-  · 单人模式：无需开房，直接"双龙开始 单人"即可自动建房开局，默认无改色，可追加 改色/无改色 指定颜色（例："双龙开始 单人 改色"；也可沿用先开房再开始的旧流程）；其余三家由AI代玩（AI不胡、不补杠、响应默认过）。此模式不计入排行榜分数。
-  · 单人高级模式：直接"双龙开始 单人高级"即可（默认无改色，可追加 改色/无改色，如"双龙开始 单人高级 改色"），AI 会尽力组牌胡牌（吃碰杠、机会牌选最优候选、向听最优弃牌）；不计分、不入排行榜；起胡倍率与普通模式一致（改色房按改色门槛、无改色房按无改色门槛），仅全局首次胡牌须凑够番型倍率。
+  · 单人模式：无需开房，直接"双龙开始 单人"即可自动建房开局，默认无改色，可追加 改色/无改色 指定颜色（例："双龙开始 单人 改色"；也可沿用先开房再开始的旧流程）；其余三家由AI代玩（AI不胡、不补杠、响应默认过）。此模式本局照常计分，但不计入排行榜分数。
+  · 单人高级模式：直接"双龙开始 单人高级"即可（默认无改色，可追加 改色/无改色，如"双龙开始 单人高级 改色"），AI 会尽力组牌胡牌（吃碰杠、机会牌选最优候选、向听最优弃牌）；本局照常计分、不入排行榜；起胡倍率与普通模式一致（改色房按改色门槛、无改色房按无改色门槛），仅全局首次胡牌须凑够番型倍率。
   · 起胡门槛：仅整局首次胡牌须达到场次起胡倍率；首次胡牌出现后，后续任何胡牌不再校验倍率门槛。
   · 改色牌：目标只能是普通牌（癞子等功能牌不可改色），且必须换成不同花色；未胡时目标牌组全为同花则自动按「换一张」兜底；已胡后只能改牌组（可改牌组时不允许换一张），改牌组不可用（无牌组/全为同花/牌组前4张无普通牌）时自动按「换一张」兜底（弃置改色牌并摸一张）。
   · 功能牌分步选择：机会牌、癞子、改色均按菜单一步步回复序号即可（每一步都可回复 0 或「取消」取消并放回当前功能牌）：机会牌回复候选序号；癞子回复 1/2/3 选操作，复制手牌/补杠再按列表回复序号；改色回复 1/2/3 选操作，改手牌/改牌组再按列表回复序号与花色序号（或花色符号 ♠/♦/♥/♣，★=提升牌组类型）。全程无需一次输入多个参数（旧的多参数写法仍兼容但不再需要）。已胡自动回合改色：先发「双龙胡牌选择 改牌组」列出可改色的牌，回复字母选牌，再按提示回复序号/花色符号选新花色；可改牌组时不允许换一张，改牌组不可用时自动按「换一张」兜底。`
@@ -2446,6 +2831,24 @@ export function apply(ctx: Context, config: Config) {
       return '当前无需操作'
     })
 
+  ctx.command('双龙放弃', '放弃当前多选操作（私聊）')
+    .action(async ({ session }) => {
+      if (!session) return '无法获取会话信息'
+      if (session.guildId) return '请私聊使用此指令'
+      if (!session.userId) return '无法获取用户信息'
+      const room = userToRoom.get(session.userId)
+      if (!room) return '您未加入任何房间'
+      if (!room.game) return '对局未开始'
+      const playerIdx = getPlayerIdx(room, session.userId)
+      if (playerIdx === -1) return '您不在房间中'
+      // 只收起当前这组多选候选面板，回到等待操作状态；不记录过、不推进对局
+      const sg = autoPanelSignatures.get(session.userId)
+      if (!sg || sg.roomId !== room.roomId) return '当前没有可放弃的多选操作'
+      autoPanelDismiss.set(session.userId, sg)
+      pushInteractiveBoard(session.userId)
+      return '已收起多选面板，可继续点击手牌或其他操作'
+    })
+
   ctx.command('双龙暗杠 [手牌uids:string]', '暗杠（私聊）：无参数自动选择，多选时按提示序号')
     .action(async ({ session }, rawHandUidsStr) => {
       if (!session) return '无法获取会话信息'
@@ -2551,8 +2954,14 @@ export function apply(ctx: Context, config: Config) {
     if (addGangLosesSpecialGroup(gangGroup.cards, pendingCard)) {
       const gLabel = GROUP_TYPE_MAP[gangGroup.type] || gangGroup.type
       await session.send(`⚠️ 牌组${gangGroup.groupId}（${gLabel}）当前为同花刻/同花顺（长度倍率×2），补杠 ${formatCardShort(pendingCard)} 后将失去该特殊类型，倍率可能变小。是否确认补杠？`)
-      const ans = await session.prompt(60000)
-      if (!ans || ans.trim().toLowerCase() !== 'y') {
+      const ans = await promptChoice(session, uid, {
+        title: '确认补杠？',
+        items: [
+          { label: '确认补杠', sub: `牌组#${gangGroup.groupId} 将失去${gLabel}特殊类型，倍率可能变小`, cmd: 'y' },
+          { label: '取消补杠', sub: '保持牌组不变，可改选 胡 / 打出', cmd: 'n' },
+        ],
+      })
+      if (!ans || ans.toLowerCase() !== 'y') {
         return `已取消补杠。牌组${gangGroup.groupId} 保持${gLabel}不变，可改选 胡/打出。`
       }
     }
@@ -2686,9 +3095,15 @@ export function apply(ctx: Context, config: Config) {
       // R3：同花刻/同花顺牌组补杠若会失去特殊类型（倍率可能变小），需玩家二次确认
       if (addGangLosesSpecialGroup(targetGroup.cards, gangCard)) {
         const tLabel = GROUP_TYPE_MAP[targetGroup.type] || targetGroup.type
-        await session.send(`⚠️ 牌组${targetGroup.groupId}（${tLabel}）当前为同花刻/同花顺（长度倍率×2），补杠 ${formatCardShort(gangCard)} 后将失去该特殊类型，倍率可能变小。是否确认补杠？（回复 y 确认，其它取消）`)
-        const confirm = await session.prompt(60000)
-        if (!confirm || confirm.trim().toLowerCase() !== 'y') {
+        await session.send(`⚠️ 牌组${targetGroup.groupId}（${tLabel}）当前为同花刻/同花顺（长度倍率×2），补杠 ${formatCardShort(gangCard)} 后将失去该特殊类型，倍率可能变小。是否确认补杠？`)
+        const confirm = await promptChoice(session, session.userId, {
+          title: '确认补杠？',
+          items: [
+            { label: '确认补杠', sub: `牌组#${targetGroup.groupId} 将失去${tLabel}特殊类型，倍率可能变小`, cmd: 'y' },
+            { label: '取消补杠', sub: '保持牌组不变', cmd: 'n' },
+          ],
+        })
+        if (!confirm || confirm.toLowerCase() !== 'y') {
           return `已取消补杠。牌组${targetGroup.groupId} 保持${tLabel}不变。`
         }
       }
@@ -2932,6 +3347,7 @@ export function apply(ctx: Context, config: Config) {
         const { choices, tonghuaGroupIds } = buildColorGroupChoices(player)
         /** 改牌组不可用 → 兜底「换一张」：弃置改色牌并摸一张，继续自动流程 */
         const doHuaYiZhang = async (reason: string): Promise<void> => {
+          setChoicePanel(session.userId, null)
           player.pool = null
           room.huPlayerPendingChoice = null
           game.huPendingCard = null
@@ -2978,6 +3394,7 @@ export function apply(ctx: Context, config: Config) {
             return `改色失败：改色后牌组 ${groupId} 不合法，请重新选择花色`
           }
           recomputeGroupType(group)
+          setChoicePanel(session.userId, null)
           player.pool = null
           room.huPlayerPendingChoice = null
           const newDrawn = drawOne(game)
@@ -3018,8 +3435,10 @@ export function apply(ctx: Context, config: Config) {
           choice.selectedColorCard = undefined
           if (choices.length === 1) {
             choice.selectedColorCard = { groupId: choices[0].groupId, index: choices[0].index }
+            setChoicePanel(session.userId, buildHuColorSuitPanel(choices[0]))
             return formatSuitMenu(choices[0])
           }
+          setChoicePanel(session.userId, buildHuColorPickPanel(choices))
           const listed = choices.slice(0, HUICOLOR_LETTERS.length)
           const lines = listed.map((ch, i) => `${HUICOLOR_LETTERS[i]}. ${formatColorGroupCardChoice(ch)}`)
           lines.push(`请发送「双龙胡牌选择 <字母>」选择要改色的牌（共 ${choices.length} 张）${tonghuaNote}`)
@@ -3036,6 +3455,7 @@ export function apply(ctx: Context, config: Config) {
           }
           const ch = choices[letterIdx]
           choice.selectedColorCard = { groupId: ch.groupId, index: ch.index }
+          setChoicePanel(session.userId, buildHuColorSuitPanel(ch))
           return formatSuitMenu(ch)
         }
         if (!choice.selectedColorCard && /^\d+$/.test(optionText)) {
@@ -3043,6 +3463,7 @@ export function apply(ctx: Context, config: Config) {
           if (idx >= 1 && idx <= maxPickable) {
             const ch = choices[idx - 1]
             choice.selectedColorCard = { groupId: ch.groupId, index: ch.index }
+            setChoicePanel(session.userId, buildHuColorSuitPanel(ch))
             return formatSuitMenu(ch)
           }
           return `序号 ${idx} 超出范围（当前可选择 1~${maxPickable} 张）；请发送「双龙胡牌选择 改牌组」重看列表`
@@ -3067,7 +3488,10 @@ export function apply(ctx: Context, config: Config) {
             return `无效的花色选择。\n${formatSuitMenu(ch)}`
           }
           const err = await performGroupColorChange(ch.groupId, ch.index, newSuit)
-          if (err) return `${err}\n${formatSuitMenu(ch)}`
+          if (err) {
+            setChoicePanel(session.userId, buildHuColorSuitPanel(ch))
+            return `${err}\n${formatSuitMenu(ch)}`
+          }
           return
         }
 
@@ -3220,11 +3644,13 @@ export function apply(ctx: Context, config: Config) {
       return 'deckEmpty'
     }
     // 功能牌使用页（真实对局「请选择你想要的牌」）：每张候选牌标注能否立即杠（暗杠/补杠）
+    const uid = room.players[playerIdx]
     try {
       const chanceView: TableChanceView = {
         title: '请选择你想要的牌',
         tip: `本局第 ${player.chanceUsedCount || 1} 次使用随机选牌，可翻 ${candidates.length} 张`,
         pendingText: '使用机会牌选牌中…',
+        cancelCmd: '0',
         candidates: candidates.map(c => {
           const canGang = canAnGangWith([...player.hand, c]) || canAddGangCard(player, c)
           return {
@@ -3235,6 +3661,8 @@ export function apply(ctx: Context, config: Config) {
           }
         }),
       }
+      // 持久化视图：后续任何牌桌推送都带此选牌页，网页端直接点牌 / 点「取消并放回」即可完成
+      setChanceView(uid, chanceView)
       const img = await renderTableViewImage(ctx, config, room, playerIdx, { chanceView, showOps: false })
       if (img) await session.send(img)
     } catch { /* 图片渲染异常不影响文字交互 */ }
@@ -3247,6 +3675,7 @@ export function apply(ctx: Context, config: Config) {
       player.chanceUsedCount = Math.max(0, player.chanceUsedCount - 1)
       game.pool.push(...candidates)
       restore()
+      setChanceView(uid, null)
       await session.send(reason)
       return 'cancelled'
     }
@@ -3262,6 +3691,7 @@ export function apply(ctx: Context, config: Config) {
       const selected = candidates[selIdx]
       // finishChanceSelect：选中牌进摸牌区并设为 pending、计叠花；未选中牌回牌堆尾部
       finishChanceSelect(game, playerIdx, selected.uid, candidates)
+      setChanceView(uid, null)
       await session.send(`已选择 ${formatCardWithSpace(selected)} 进入摸牌区`)
       return 'ok'
     }
@@ -3292,10 +3722,10 @@ export function apply(ctx: Context, config: Config) {
       return 'cancelled'
     }
     const parseNums = (s: string) => s.split(/[,，]/).map(x => parseInt(x.trim(), 10))
-    const readInput = async (): Promise<string | null> => {
-      const input = await session.prompt(60000)
-      return input && input.trim() ? input.trim() : null
-    }
+    const uid = room.players[playerIdx]
+    /** 网页端点击面板 / QQ 端文字输入共用：面板选项文本仍由 session.prompt 消费 */
+    const readInput = async (panel: TableChoicePanelView | null = null): Promise<string | null> =>
+      promptChoice(session, uid, panel)
     const isCancelText = (s: string) => isFuncCancelInput(s)
 
     /** 执行手牌改色（指定手牌 uid 的花色改为 newSuit） */
@@ -3373,10 +3803,14 @@ export function apply(ctx: Context, config: Config) {
           `请选择要改色的手牌（回复序号 1-${targets.length}；回复 0 或「取消」取消并放回改色牌）：`,
           ...lines,
         ].join('\n'))
+        const pickPanel: TableChoicePanelView = {
+          title: '改色牌 · 选择要改色的手牌',
+          items: choiceItems(targets.map((c, i) => ({ label: `手牌 ${i + 1}`, sub: formatCandidateCard(c), cmd: String(i + 1) }))),
+        }
         let picked: GameCard | null = null
         for (let attempt = 0; attempt < 3 && !picked; attempt++) {
           if (attempt > 0) await session.send(`无效选择，请回复序号 1-${targets.length}（回复 0 或「取消」取消并放回改色牌）`)
-          const input = await readInput()
+          const input = await readInput(pickPanel)
           if (input === null) return fail('操作超时，已取消，改色牌已放回')
           if (isCancelText(input)) return fail('已取消，改色牌已放回')
           if (/^2[,，]/.test(input)) {
@@ -3401,9 +3835,13 @@ export function apply(ctx: Context, config: Config) {
         `将 ${formatCandidateCard(target)} 改为哪个花色（回复序号 1-${altSuits.length}，或回复花色符号 ♠/♦/♥/♣；回复 0 或「取消」取消并放回改色牌）：`,
         ...suitLines,
       ].join('\n'))
+      const suitPanel: TableChoicePanelView = {
+        title: `改色牌 · 将 ${formatCandidateCard(target)} 改为哪个花色`,
+        items: choiceItems(altSuits.map((s, i) => ({ label: `改为 ${formatSuitRank(target.rank, s)}`, cmd: String(i + 1) }))),
+      }
       for (let attempt = 0; attempt < 3; attempt++) {
         if (attempt > 0) await session.send(`无效选择，请回复序号 1-${altSuits.length} 或花色符号 ♠/♦/♥/♣（回复 0 或「取消」取消并放回改色牌）`)
-        const input = await readInput()
+        const input = await readInput(suitPanel)
         if (input === null) return fail('操作超时，已取消，改色牌已放回')
         if (isCancelText(input)) return fail('已取消，改色牌已放回')
         let newSuit: number | null = null
@@ -3448,10 +3886,14 @@ export function apply(ctx: Context, config: Config) {
           `请选择要改色的牌组牌（回复序号 1-${choices.length}；回复 0 或「取消」取消并放回改色牌）：`,
           ...lines,
         ].join('\n') + tonghuaNote)
+        const pickPanel: TableChoicePanelView = {
+          title: '改色牌 · 选择要改色的牌组牌',
+          items: choiceItems(choices.map((ch, i) => ({ label: `牌组牌 ${i + 1}`, sub: formatColorGroupCardChoice(ch), cmd: String(i + 1) }))),
+        }
         let picked: ColorGroupCardChoice | null = null
         for (let attempt = 0; attempt < 3 && !picked; attempt++) {
           if (attempt > 0) await session.send(`无效选择，请回复序号 1-${choices.length}（回复 0 或「取消」取消并放回改色牌）`)
-          const input = await readInput()
+          const input = await readInput(pickPanel)
           if (input === null) return fail('操作超时，已取消，改色牌已放回')
           if (isCancelText(input)) return fail('已取消，改色牌已放回')
           if (/^3[,，]/.test(input)) {
@@ -3475,9 +3917,17 @@ export function apply(ctx: Context, config: Config) {
         `将 ${formatColorGroupCardChoice(chosen)} 改为哪个花色（回复序号 1-${suitOptions.length}，或回复花色符号 ♠/♦/♥/♣；★=提升牌组类型；回复 0 或「取消」取消并放回改色牌）：`,
         ...suitLines,
       ].join('\n'))
+      const suitPanel: TableChoicePanelView = {
+        title: `改色牌 · 将 ${formatColorGroupCardChoice(chosen)} 改为哪个花色`,
+        items: choiceItems(suitOptions.map((o, i) => ({
+          label: suitLines[i] ? suitLines[i].replace(/^\d+\.\s*/, '') : `花色 ${i + 1}`,
+          sub: '★ = 提升牌组类型',
+          cmd: String(i + 1),
+        }))),
+      }
       for (let attempt = 0; attempt < 3; attempt++) {
         if (attempt > 0) await session.send(`无效选择，请回复序号 1-${suitOptions.length} 或花色符号 ♠/♦/♥/♣（回复 0 或「取消」取消并放回改色牌）`)
-        const input = await readInput()
+        const input = await readInput(suitPanel)
         if (input === null) return fail('操作超时，已取消，改色牌已放回')
         if (isCancelText(input)) return fail('已取消，改色牌已放回')
         let newSuit: number | null = null
@@ -3494,9 +3944,17 @@ export function apply(ctx: Context, config: Config) {
     }
 
     await session.send('使用改色牌！请选择操作（回复序号）：\n1. 换一张（直接打出改色牌并摸一张）\n2. 改手牌花色（先列出可选牌，再选新花色）\n3. 改牌组花色（先列出牌组牌与改后牌型，再选新花色）\n0. 取消并放回改色牌')
+    const menuPanel: TableChoicePanelView = {
+      title: '使用改色牌 · 请选择操作',
+      items: choiceItems([
+        { label: '换一张', sub: '直接打出改色牌并摸一张', cmd: '1' },
+        { label: '改手牌花色', sub: '先列出可选牌，再选新花色', cmd: '2' },
+        { label: '改牌组花色', sub: '先列出牌组牌与改后牌型，再选新花色', cmd: '3' },
+      ]),
+    }
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt > 0) await session.send('无效选择，请回复序号 1/2/3，或 0 取消并放回改色牌')
-      const rawInput = await readInput()
+      const rawInput = await readInput(menuPanel)
       if (rawInput === null) return fail('操作超时，已取消，改色牌已放回')
       const raw = rawInput
 
@@ -3566,10 +4024,10 @@ export function apply(ctx: Context, config: Config) {
       await session.send(msg)
       return 'cancelled'
     }
-    const readInput = async (): Promise<string | null> => {
-      const input = await session.prompt(60000)
-      return input && input.trim() ? input.trim() : null
-    }
+    const uid = room.players[playerIdx]
+    /** 网页端点击面板 / QQ 端文字输入共用：面板选项文本仍由 session.prompt 消费 */
+    const readInput = async (panel: TableChoicePanelView | null = null): Promise<string | null> =>
+      promptChoice(session, uid, panel)
     const canCopy = !game.firstHuOccurred && !player.isHu
 
     /** 复制一张普通手牌进入摸牌区（不触发胡判定） */
@@ -3595,9 +4053,15 @@ export function apply(ctx: Context, config: Config) {
       // 同花刻/同花顺补杠可能失去特殊类型（长度倍率双算），需二次确认
       if (addGangLosesSpecialGroup(group.cards, removedCard)) {
         const gLabel = GROUP_TYPE_MAP[group.type] || group.type
-        await session.send(`⚠️ 牌组${groupId}（${gLabel}）当前为同花刻/同花顺（长度倍率×2），补杠癞子后将失去该特殊类型，倍率可能变小。是否确认补杠？回复 y 确认，其他取消`)
-        const confirmInput = await session.prompt(60000)
-        if (!confirmInput || confirmInput.trim().toLowerCase() !== 'y') return fail('已取消补杠，癞子已放回')
+        await session.send(`⚠️ 牌组${groupId}（${gLabel}）当前为同花刻/同花顺（长度倍率×2），补杠癞子后将失去该特殊类型，倍率可能变小。是否确认补杠？`)
+        const confirmInput = await promptChoice(session, uid, {
+          title: '确认补杠？',
+          items: [
+            { label: '确认补杠', sub: `牌组#${groupId} 将失去${gLabel}特殊类型，倍率可能变小`, cmd: 'y' },
+            { label: '取消补杠', sub: '癞子放回，保持牌组不变', cmd: 'n' },
+          ],
+        })
+        if (!confirmInput || confirmInput.toLowerCase() !== 'y') return fail('已取消补杠，癞子已放回')
       }
       const ok = doAddGangWithCard(player, removedCard, groupId)
       if (!ok) return fail('补杠失败，癞子已放回')
@@ -3614,11 +4078,19 @@ export function apply(ctx: Context, config: Config) {
     }
 
     await session.send(`使用癞子！请选择操作（回复序号）：\n1. 换一张（直接打出癞子并摸一张）\n2. 复制手牌（复制一张普通手牌进入摸牌区，不触发胡判定）${canCopy ? '' : '（已有人胡牌，禁止复制）'}\n3. 补杠（将癞子追加到已有牌组，补后摸一张）\n0. 取消并放回癞子`)
+    const menuPanel: TableChoicePanelView = {
+      title: '使用癞子 · 请选择操作',
+      items: choiceItems([
+        { label: '换一张', sub: '直接打出癞子并摸一张', cmd: '1' },
+        { label: '复制手牌', sub: canCopy ? '复制一张普通手牌进入摸牌区，不触发胡判定' : '已有人胡牌，禁止复制', cmd: '2' },
+        { label: '补杠', sub: '将癞子追加到已有牌组，补后摸一张', cmd: '3' },
+      ]),
+    }
 
     let choice: number | null = null
     for (let attempt = 0; attempt < 3 && choice === null; attempt++) {
       if (attempt > 0) await session.send('无效选择，请回复序号 1/2/3，或 0 取消并放回癞子')
-      const rawInput = await readInput()
+      const rawInput = await readInput(menuPanel)
       if (rawInput === null) return fail('操作超时，已取消，癞子已放回')
       if (isFuncCancelInput(rawInput)) return fail('已取消，癞子已放回')
       if (/^[123]$/.test(rawInput)) { choice = parseInt(rawInput, 10); break }
@@ -3665,9 +4137,13 @@ export function apply(ctx: Context, config: Config) {
         `请选择要复制的普通手牌（回复序号 1-${targets.length}；回复 0 或「取消」取消并放回癞子）：`,
         ...lines,
       ].join('\n'))
+      const copyPanel: TableChoicePanelView = {
+        title: '癞子 · 选择要复制的普通手牌',
+        items: choiceItems(targets.map((c, i) => ({ label: `手牌 ${i + 1}`, sub: formatCandidateCard(c), cmd: String(i + 1) }))),
+      }
       for (let attempt = 0; attempt < 3; attempt++) {
         if (attempt > 0) await session.send(`无效选择，请回复序号 1-${targets.length}（回复 0 或「取消」取消并放回癞子）`)
-        const input = await readInput()
+        const input = await readInput(copyPanel)
         if (input === null) return fail('操作超时，已取消，癞子已放回')
         if (isFuncCancelInput(input)) return fail('已取消，癞子已放回')
         if (/^\d+$/.test(input)) {
@@ -3694,9 +4170,17 @@ export function apply(ctx: Context, config: Config) {
       `请选择要补杠的牌组（回复序号 1-${validGroups.length}；回复 0 或「取消」取消并放回癞子）：`,
       ...gLines,
     ].join('\n'))
+    const gangPanel: TableChoicePanelView = {
+      title: '癞子补杠 · 选择牌组',
+      items: choiceItems(validGroups.map((g, i) => ({
+        label: `牌组 #${g.groupId}`,
+        sub: `${GROUP_TYPE_MAP[g.type] || g.type}x${g.cards.length}`,
+        cmd: String(i + 1),
+      }))),
+    }
     for (let attempt = 0; attempt < 3; attempt++) {
       if (attempt > 0) await session.send(`无效选择，请回复序号 1-${validGroups.length}（回复 0 或「取消」取消并放回癞子）`)
-      const input = await readInput()
+      const input = await readInput(gangPanel)
       if (input === null) return fail('操作超时，已取消，癞子已放回')
       if (isFuncCancelInput(input)) return fail('已取消，癞子已放回')
       if (/^\d+$/.test(input)) {
@@ -3750,6 +4234,8 @@ export function apply(ctx: Context, config: Config) {
    * 分支二（有 type 字段）：来自 runHuPlayerTurn 的胡牌玩家自动回合结果
    */
   async function handleGameResult(room: Room, ctx: Context, result: any) {
+    // 结算中/已结束：丢弃并发的旧回合链，避免重复推进与覆盖结算画面
+    if (room.ending) return
     if (result.done) {
       if (result.msg) await broadcastRoomMessage(room, ctx, result.msg)
       if (room.game && isGameOver(room.game)) {
@@ -4049,7 +4535,15 @@ export function apply(ctx: Context, config: Config) {
         await handleGameResult(room, ctx, nextResult)
         return
       }
-      const prompt = `使用改色牌！（已胡后只可改牌组，不可改手牌、不可换一张）\n· 发送「双龙胡牌选择 改牌组」列出可改色的牌，回复字母选牌后再按提示回复序号/花色符号选新花色（★=提升牌组类型，改后摸一张）\n（无可用改牌组时才会自动按「换一张」兜底）`
+      // 网页端：把「改牌组 → 选字母 → 选花色」三级文字流程直接铺成可点击面板
+      const { choices: huColorChoices } = buildColorGroupChoices(player)
+      if (huColorChoices.length === 1) {
+        room.huPlayerPendingChoice!.selectedColorCard = { groupId: huColorChoices[0].groupId, index: huColorChoices[0].index }
+        setChoicePanel(playerUid, buildHuColorSuitPanel(huColorChoices[0]))
+      } else {
+        setChoicePanel(playerUid, buildHuColorPickPanel(huColorChoices))
+      }
+      const prompt = `使用改色牌！（已胡后只可改牌组，不可改手牌、不可换一张）\n· 网页端直接点击牌桌上的选项完成选择\n· QQ 端发送「双龙胡牌选择 改牌组」列出可改色的牌，回复字母选牌后再按提示回复序号/花色符号选新花色（★=提升牌组类型，改后摸一张）\n（无可用改牌组时才会自动按「换一张」兜底）`
       const img = await renderTableViewImage(ctx, config, room, playerIdx, { prompt, showOps: true })
       if (img) {
         safeSendPrivateMessage(playerUid, img, ctx)
@@ -4176,10 +4670,10 @@ export function apply(ctx: Context, config: Config) {
     }).join(' ')
   }
 
-  /** 处理胡牌结果：计分与广播（D类口径，结算规则见 score.ts）；单人/高级模式只广播不结算 */
+  /** 处理胡牌结果：计分与广播（D类口径，结算规则见 score.ts）；单人/高级模式同样计本局分数，但不入排行榜 */
   async function handleHuResult(room: Room, ctx: Context, huRes: HuDetectResult, huPlayerIdx: number, isZiMo: boolean, discarderIdx?: number) {
     const isAdvanced = room.aiLevel === 'advanced'
-    const isNoScore = room.isSingleMode || isAdvanced
+    const isUnranked = room.isSingleMode || isAdvanced
     // 构建番型展示（两种模式都展示）
     const gameRef = room.game
     const huPlayer = gameRef ? gameRef.players[huPlayerIdx] : undefined
@@ -4204,10 +4698,7 @@ export function apply(ctx: Context, config: Config) {
     const fanCount = countHuFanItems(huRes)
     const huName = room.players[huPlayerIdx]
     let msg: string
-    if (isNoScore) {
-      const modeTag = isAdvanced ? '高级模式不计分' : '单人模式不计分'
-      msg = `胡牌！${huName} ${isZiMo ? '自摸胡' : '放炮胡'}（${modeTag} · 倍率 ×${huRes.maxMulti} · 番型数 ${fanCount}）\n大番：${bigNames || '无'}\n小番：${smallNames || '无'}\n单组番：${groupNames || '无'}`
-    } else {
+    {
       const modeConfig = room.mode === 'withColor' ? config.withColor : config.withoutColor
       const baseScore = modeConfig.baseScore
       const multi = Math.min(huRes.maxMulti || 0, modeConfig.maxMultiCap)
@@ -4227,7 +4718,10 @@ export function apply(ctx: Context, config: Config) {
         ? `${room.players[discarderIdx]} 支付 ${score}`
         : settle.payerDesc
       const scoreBoard = room.players.map((p, i) => `${p} ${room.scores[i]}`).join(' ｜ ')
-      msg = `胡牌！${huName} ${isZiMo ? '自摸胡' : '放炮胡'}（总胡分 ${score} = 底分 ${baseScore} × 倍率 ×${multi} · 番型数 ${fanCount}）\n${payerDesc}，${huName} +${settle.huGain}\n大番：${bigNames || '无'}\n小番：${smallNames || '无'}\n单组番：${groupNames || '无'}\n当前比分：${scoreBoard}`
+      const unrankedTag = isUnranked
+        ? `（${isAdvanced ? '高级模式' : '单人模式'} · 仅本局计分，不计入排行榜）`
+        : ''
+      msg = `胡牌！${huName} ${isZiMo ? '自摸胡' : '放炮胡'}${unrankedTag}（总胡分 ${score} = 底分 ${baseScore} × 倍率 ×${multi} · 番型数 ${fanCount}）\n${payerDesc}，${huName} +${settle.huGain}\n大番：${bigNames || '无'}\n小番：${smallNames || '无'}\n单组番：${groupNames || '无'}\n当前比分：${scoreBoard}`
     }
     // 大番特效卡（静态图片）：图片模式开启时，胡出大番先发特效卡（同时命中多个大番自动分屏，最多 5 屏），再发胡牌消息
     if (activeConfig && activeConfig.imageView) {
@@ -4245,6 +4739,8 @@ export function apply(ctx: Context, config: Config) {
       }
       if (fxFans.length) {
         const caster = `${room.players[huPlayerIdx] || `玩家${huPlayerIdx}`} · ${isZiMo ? '自摸' : '放炮'}`
+        // 网页端舞台：直接把大番静态特效投到画面（停留数秒，期间后续牌桌/结算先暂存）
+        pushBigFanEffectStage(room, fxFans, caster)
         let fxImg: string | null = null
         try {
           fxImg = await renderBigFanEffectImage(ctx, fxFans, caster)
@@ -4264,6 +4760,12 @@ export function apply(ctx: Context, config: Config) {
     let result = runHuPlayerTurn(game, playerIdx)
     let guard = 0
     while (guard++ < 200) {
+      if (guard > 1) {
+        // 补杠/机会牌/改色后同回合继续摸打：每次追加摸牌也留 1 秒间隔
+        await sleep(HU_AUTO_DELAY_MS)
+        if (room.ending || room.game !== game) return
+        if (game.currentPlayerIndex !== playerIdx) return
+      }
       if (result.type === 'gameOver') {
         await endGame(room, ctx)
         return
@@ -4433,13 +4935,24 @@ export function apply(ctx: Context, config: Config) {
   /** 执行当前玩家回合：胡牌玩家自动摸打 / AI 回合 / 玩家手动回合 */
   async function executeCurrentTurn(room: Room, ctx: Context) {
     const game = room.game
-    if (!game) return
+    if (!game || room.ending) return
     const pIdx = game.currentPlayerIndex
     const player = game.players[pIdx]
     const isAI = room.isSingleMode && pIdx !== 0
     logger.info(`[executeCurrentTurn] 开始回合，玩家${pIdx} (${room.players[pIdx] || 'AI'}), isAI=${isAI}, isHu=${player.isHu}, 剩余牌=${game.pool.length}`)
 
     try {
+      if (isAI) {
+        // AI 回合留 1 秒间隔：等待期间若对局被重置/结束或轮次已变化则放弃执行
+        await sleep(AI_TURN_DELAY_MS)
+        if (room.ending || room.game !== game) return
+        if (game.currentPlayerIndex !== pIdx) return
+      } else if (player.isHu) {
+        // 已胡真人自动摸打同样留 1 秒间隔：等待期间若对局被重置/结束或轮次已变化则放弃执行
+        await sleep(HU_AUTO_DELAY_MS)
+        if (room.ending || room.game !== game) return
+        if (game.currentPlayerIndex !== pIdx) return
+      }
       if (player.isHu) {
         // 已胡 AI：自动处理机会/改色/胡/补杠/打出，不弹人工交互
         if (isAI) {
@@ -4660,26 +5173,33 @@ export function apply(ctx: Context, config: Config) {
 
 // ===================== 7. 结算 =====================
 
-/** 对局结束：广播得分，多人普通模式更新数据库累计分数；单人/高级模式不计分、不入排行榜 */
+/** 对局结束：广播得分，多人普通模式更新数据库累计分数；单人/高级模式照常计本局分、不入排行榜 */
 async function endGame(room: Room, ctx: Context) {
   const game = room.game
   if (!game) return
+  if (room.ending) return   // 防止并发回合链重复进入结算
+  room.ending = true
 
   const isAdvanced = room.aiLevel === 'advanced'
   const isSingle = room.isSingleMode
   const realPlayers = room.players.filter(uid => !isAiUid(uid))
   let msg: string
   if (isAdvanced || isSingle) {
-    const modeTag = isAdvanced ? '高级模式不计分' : '单人模式不计分'
+    const modeTag = isAdvanced ? '高级模式 · 仅本局计分，不计入排行榜' : '单人模式 · 仅本局计分，不计入排行榜'
     const huStats = room.players.map((uid, i) => {
       const player = game.players[i]
       return `玩家${i}(${uid})：胡牌=${player.isHu ? '是' : '否'}`
     }).join('\n')
-    msg = `牌库已空，对局结束！（${modeTag}）\n${huStats}`
+    msg = `牌库已空，对局结束！（${modeTag}）\n${huStats}\n最终得分：\n${room.players.map((uid, i) => `玩家${i}(${uid})：${room.scores[i]}分`).join('\n')}`
   } else {
     msg = `牌库已空，对局结束！\n最终得分：\n${room.players.map((uid, i) => `玩家${i}(${uid})：${room.scores[i]}分`).join('\n')}`
   }
   // 单局游戏结束后：优先发送终局排行结算图片（图片模式开启且渲染成功）；失败/关闭时回退文字结算
+  // 网页端同时把结算画面 HTML 直推到牌桌区（每位真人玩家一份），不依赖 puppeteer 渲染是否成功
+  try {
+    const endView = buildGameEndView(room)
+    if (endView) pushGameEndStage(room, endView)
+  } catch { /* 结算画面推送失败不影响结算 */ }
   let endImg: string | null = null
   try {
     endImg = await renderGameEndImage(ctx, room)
@@ -4724,4 +5244,5 @@ async function endGame(room: Room, ctx: Context) {
     room.players = realPlayers.length > 0 ? realPlayers : [room.owner]
   }
   clearPendingState(room)
+  notifyRoomChanged()
 }

@@ -234,13 +234,12 @@ export function dealInitCards(game: ShuangLongGame): void {
   }
   // 取4张癞子用于开局强制分配
   const assignLai = allLaiCards.splice(0,4)
-  // 剩余癞子放回牌池
-  game.pool = [...restPool, ...allLaiCards]
 
-  // 2. 每个玩家先发6张
+  // 2. 每个玩家先发6张（从非癞子池发，不提前动用到摸牌池的癞子）
+  const dealPool = restPool
   for (const p of game.players) {
     for (let i = 0; i < 6; i++) {
-      const c = game.pool.shift()
+      const c = dealPool.shift()
       if (!c) break
       p.hand.push(c)
       countFlowerOnce(p, c)
@@ -255,6 +254,11 @@ export function dealInitCards(game: ShuangLongGame): void {
     // 癞子不增加叠花，countFlowerOnce 内部自动跳过，调用无害
     countFlowerOnce(p, laiCard)
   }
+
+  // 4. 剩余牌与剩余癞子混匀后再作为摸牌池
+  // （此前直接 [...restPool, ...allLaiCards] 会把剩余6张癞子全堆在牌堆最底部，
+  //  摸到牌堆末尾时必然连续摸到多张癞子，属于发牌顺序 bug）
+  game.pool = shuffle([...dealPool, ...allLaiCards])
 }
 
 let nextCopyUid = 90000
